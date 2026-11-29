@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  ApiError, errorMessage, type Account, type Api, type CompletionFields, type DraftAction, type Participant,
-  type Proposal, type PublishedRisk, type RiskGroup, type RiskHistory,
+  ApiError, errorMessage, type Account, type Api, type CompletionFields, type Participant,
+  type Proposal, type ProposalOccurrenceSet, type PublishedRisk, type RiskGroup, type RiskHistory,
 } from "./api";
-import { AssigneeName, CompletionEditor, dateLabel, FieldDetails, FieldEditor, proposalStatuses, riskStates } from "./risk-fields";
+import { AssigneeName, CompletionEditor, dateLabel, FieldDetails, riskStates } from "./risk-fields";
 import {
   canEditPublished, manualReviewDateLabel, PublishedEditor, publishedFieldLabels, publishedValue, reviewDateValue,
 } from "./published-editor";
 import { RiskOccurrences } from "./risk-occurrences";
 import { GroupSelect, noGroup } from "./risk-groups";
-
+import { useRiskFormErrors } from "./risk-form";
+import type { CardTab } from "./navigation";
 import { readCard, type Card, type Selection } from "./read-card";
+import { useUnsavedChanges } from "./unsaved-changes";
+import { CommentAction, ProposalCard, ProposalDiscussion } from "./proposal-card";
 
 type Update = (selection: Selection, message: string, refreshCard?: boolean) => void;
+type Notice = (message: string, refreshList?: boolean) => void;
 
 const events: Record<RiskHistory["events"][number]["action"], string> = {
   SUBMIT: "Отправлено на ревью", RETURN: "Возвращено автору", APPROVE: "Утверждено",
@@ -21,19 +25,25 @@ const events: Record<RiskHistory["events"][number]["action"], string> = {
   GROUP_CHANGED: "Группа изменена", FIELDS_UPDATED: "Поля изменены",
   EDIT_CLOSED_BY_MIGRATION: "Правка закрыта при переходе на прямое редактирование",
 };
-const actionMessages: Record<DraftAction, string> = {
-  submit: "Предложение отправлено на ревью.", return: "Предложение возвращено автору.",
-  approve: "Версия утверждена.", withdraw: "Предложение отозвано.", unblock: "Предложение закрыто.",
-};
-const terminal = (proposal: Proposal) => ["APPROVED", "WITHDRAWN", "CLOSED"].includes(proposal.status);
 const eventDate = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "long", timeZone: "UTC" });
+const initialCompletion: CompletionFields = { riskState: "REMOVED", closureReason: null };
 
-export function RiskCard({ api, selection, account, participants, groups, refreshParticipants, onUpdate, initial }: {
+export function RiskCard({ api, selection, account, participants, groups, refreshParticipants, onUpdate, onNotice,
+  initial, refresh, onReload: reload, tab, tabLink, onTabChange, publishedLink, proposalLink }: {
   api: Api; selection: Selection; account: Account; participants: Participant[]; onUpdate: Update; initial?: Card;
+  onNotice: Notice;
+  refresh: number;
+  onReload: () => void;
+  tab: CardTab;
+  tabLink: (tab: CardTab) => string;
+  onTabChange: (tab: CardTab) => void;
+  publishedLink: string;
+  proposalLink: (draft: Proposal) => string;
   groups: RiskGroup[];
   refreshParticipants: () => Promise<void>;
 }) {
   const [card, setCard] = useState<Card | null>(initial ?? null);
+  const [loadedRefresh, setLoadedRefresh] = useState(refresh);
   const [error, setError] = useState("");
   const [loadingError, setLoadingError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -44,17 +54,41 @@ export function RiskCard({ api, selection, account, participants, groups, refres
   const [candidate, setCandidate] = useState<string | null>(null);
   const [editingGroup, setEditingGroup] = useState(false);
   const [groupId, setGroupId] = useState<string | null>(null);
+  const { form: completionForm, errors: completionErrors, setErrors: setCompletionErrors } = useRiskFormErrors(busy || conflict);
+  const [completionError, setCompletionError] = useState("");
   const confirmDialog = useRef<HTMLDialogElement>(null);
-  const { riskId, proposal } = selection;
+  const { riskId, versionId } = selection;
 
   useEffect(() => {
     if (initial) return;
     let cancelled = false;
-    readCard(api, selection, account.id)
-      .then((data) => { if (!cancelled) setCard(data); })
+    readCard(api, selection)
+      .then((data) => {
+        if (cancelled) return;
+        setCard(data);
+        setLoadedRefresh(refresh);
+        setLoadingError("");
+      })
       .catch((error) => { if (!cancelled) setLoadingError(errorMessage(error)); });
     return () => { cancelled = true; };
-  }, [api, selection, initial, account.id]);
+  }, [api, selection, initial, refresh]);
+
+  function setProposalOccurrences(proposalOccurrences: ProposalOccurrenceSet) {
+    setCard((current) => {
+      if (current?.proposal?.versionId !== versionId || !current?.proposalOccurrences ||
+          current.proposalOccurrences.occurrenceSetRevision > proposalOccurrences.occurrenceSetRevision) return current;
+      return { ...current, proposalOccurrences };
+    });
+  }
+
+  const published = card?.published;
+  const assignmentAtOpen = participants.some(({ id }) => id === published?.assignee?.id) && published?.assignee?.active
+    ? published.assignee.id : null;
+  useUnsavedChanges(
+    (editingGroup && groupId !== (published?.group?.id ?? null)) ||
+    (editingAssignment && (candidate || null) !== assignmentAtOpen) ||
+    (completion !== null && (completion.riskState !== initialCompletion.riskState || !!completion.closureReason)),
+  );
 
   async function run(operation: () => Promise<void>) {
     setBusy(true);
@@ -136,25 +170,46 @@ export function RiskCard({ api, selection, account, participants, groups, refres
     });
   }
 
-  const reload = () => onUpdate(selection, "");
   if (loadingError) return <div role="alert" className="error">{loadingError} <button onClick={reload}>Повторить</button></div>;
   if (!card) return <p role="status">Загружаем карточку…</p>;
-  const { published, draft, history, occurrences } = card;
+  const { currentDraft, history, occurrences, proposalOccurrences } = card;
+  const proposal = card.proposal?.versionId === versionId ? card.proposal : null;
+  const first = proposal?.kind === "FIRST";
+  const proposalItems = proposalOccurrences?.items ?? proposal?.latestSubmission?.occurrences;
   const snapshot = published?.snapshot;
   const manualReviewDate = published?.assessment.manualReviewDate;
   const unblock = published?.unblock;
   const candidates = participants.filter(({ id }) => id !== published?.assignee?.id || published.assignee.active);
   const selectedCandidate = candidate === "" || candidates.some(({ id }) => id === candidate) ? candidate : null;
   const canManage = snapshot?.riskState === "ACTIVE" && (account.isReviewer || account.isAdmin);
+  const tabs: { id: CardTab; label: string }[] = [{ id: "card", label: "Карточка" }];
+  if ((first && proposalItems) || (published && occurrences)) tabs.push({ id: "occurrences", label: "Случаи проявления" });
+  if (versionId ? proposal : history) tabs.push({ id: "history", label: "История" });
+  const visibleTab = tabs.some(({ id }) => id === tab) ? tab : "card";
 
   return <div className="stack">
     <div className="card-id">ID риска <code>{riskId}</code></div>
-    {!published && !draft && !history && <p className="notice" role="status">Карточка больше недоступна.</p>}
-    {proposal && !draft && (published || history) && <p className="notice">Предложение вышло из работы. Результат указан в истории.</p>}
+    {published && versionId && <a className="context-link" href={publishedLink}>Открыть опубликованный риск</a>}
+    {published && !versionId && currentDraft &&
+      <a className="context-link" href={proposalLink(currentDraft)}>Открыть предложение</a>}
+    <nav className="card-tabs" aria-label="Разделы карточки">
+      {tabs.map(({ id, label }) => <a key={id} id={`risk-tab-${id}`} href={tabLink(id)}
+        aria-current={id === visibleTab ? "page" : undefined} onClick={(event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          onTabChange(id);
+        }}>{label}</a>)}
+    </nav>
     {error && <p className="error" role="alert">{error}</p>}
     {conflict && <button onClick={reload}>Обновить карточку</button>}
-    {published && snapshot && <section className="panel risk-panel stack">
-      <div><div className="section-label">Опубликованная версия</div><h2>{snapshot.title}</h2></div>
+    <div role="tabpanel" aria-labelledby="risk-tab-card" hidden={visibleTab !== "card"}>
+    {(versionId ? !proposal : !published) && <p className="notice" role="status">Карточка недоступна.</p>}
+    {!versionId && published && snapshot && <section className="panel risk-panel stack">
+      <header className="proposal-heading">
+        <div><div className="section-label">Опубликованная версия</div>
+          <h2>{editingPublished ? "Редактирование риска" : snapshot.title}</h2></div>
+        <span className="badge card-status">Статус · {riskStates[snapshot.riskState]}</span>
+      </header>
       <dl className="detail-metrics">
         <div><dt>Группа</dt><dd>{published.group?.name ?? noGroup}</dd></div>
         <div><dt>Ответственный</dt><dd><AssigneeName assignee={published.assignee} /></dd></div>
@@ -199,7 +254,11 @@ export function RiskCard({ api, selection, account, participants, groups, refres
           setEditingAssignment(true);
         }}>{published.assignee ? "Изменить назначение" : "Назначить ответственного"}</button></div>
       )}
-      <FieldDetails fields={snapshot} priority={snapshot.priority} />
+      {editingPublished ? <PublishedEditor api={api} risk={published} account={account}
+        onSaved={publishedSaved} onCancel={(refresh) => {
+          setEditingPublished(false);
+          if (refresh) onUpdate(selection, "");
+        }} /> : <FieldDetails fields={snapshot} priority={snapshot.priority} />}
       <div className="assessment">
         <span>Дата оценки <strong>{dateLabel(published.assessment.date)}</strong></span>
         {snapshot.riskState === "ACTIVE" && <span>
@@ -209,16 +268,16 @@ export function RiskCard({ api, selection, account, participants, groups, refres
         {published.assessment.reviewRequired && <strong className="overdue">Требует пересмотра</strong>}
       </div>
       {published.hasOpenDraft && <p className="notice">Предложение о завершении в работе{unblock && ` · ${unblock.authorDisplayName}`}</p>}
-      {editingPublished && <PublishedEditor api={api} risk={published} account={account}
-        onSaved={publishedSaved} onCancel={(refresh) => {
-          setEditingPublished(false);
-          if (refresh) reload();
-        }} />}
       <div className="actions">
-        {!editingPublished && canEditPublished(account, published) && <button className="primary" disabled={busy || conflict}
+        {!editingPublished && canEditPublished(account, published) && <button className="primary"
+          disabled={busy || conflict || editingGroup || editingAssignment || !!completion}
           onClick={() => { setError(""); setEditingPublished(true); }}>Редактировать</button>}
         {!editingPublished && snapshot.riskState === "ACTIVE" && !published.hasOpenDraft && !completion &&
-          <button disabled={busy || conflict} onClick={() => setCompletion({ riskState: "REMOVED", closureReason: null })}>
+          <button disabled={busy || conflict || editingGroup || editingAssignment} onClick={() => {
+            setCompletionError("");
+            setCompletionErrors({});
+            setCompletion(initialCompletion);
+          }}>
             Завершить риск
           </button>}
         {!editingPublished && snapshot.riskState === "ACTIVE" && account.isReviewer &&
@@ -244,17 +303,30 @@ export function RiskCard({ api, selection, account, participants, groups, refres
           </div>
         </dialog>}
       {completion && !editingPublished && snapshot.riskState === "ACTIVE" && !published.hasOpenDraft &&
-        <form onSubmit={(event) => {
+        <form ref={completionForm} onSubmit={(event) => {
           event.preventDefault();
+          if (busy || conflict) return;
+          setCompletionErrors({});
+          setCompletionError("");
+          onNotice("");
           void run(async () => {
-            const draft = await api.openCompletion(riskId, { expectedPublishedVersionId: snapshot.versionId, ...completion });
-            setCompletion(null);
-            onUpdate({ riskId, proposal: draft }, "Черновик завершения создан.");
+            try {
+              const draft = await api.openCompletion(riskId, { expectedPublishedVersionId: snapshot.versionId, ...completion });
+              setCompletion(null);
+              onUpdate({ riskId, versionId: draft.versionId }, "Черновик завершения создан.");
+            } catch (error) {
+              setCompletionError(errorMessage(error));
+              if (error instanceof ApiError) {
+                setCompletionErrors(error.fieldErrors);
+                if (error.code === "RISK_CONFLICT" || error.status === 404) setConflict(true);
+              }
+            }
           });
         }}>
           <fieldset className="stack" disabled={busy || conflict}>
             <legend>Завершить риск</legend>
-            <CompletionEditor fields={completion} onChange={setCompletion} />
+            <CompletionEditor fields={completion} onChange={setCompletion} errors={completionErrors} />
+            {completionError && <p className="error" role="alert">{completionError}</p>}
             <div className="actions">
               <button className="primary">Создать черновик завершения</button>
               <button type="button" onClick={() => setCompletion(null)}>Отмена</button>
@@ -267,124 +339,26 @@ export function RiskCard({ api, selection, account, participants, groups, refres
           onUpdate({ riskId }, "Блокировка правки снята.");
         })} />}
     </section>}
-    {published && occurrences && <RiskOccurrences api={api} riskId={riskId} account={account}
-      active={published.snapshot.riskState === "ACTIVE"} initial={occurrences} onReload={reload} />}
-    {draft && <ProposalCard key={`${draft.versionId}/${draft.revision}`} api={api} account={account} proposal={draft}
-      disabled={busy || conflict || editingPublished} history={history} groups={groups}
-      onUpdate={onUpdate} onReload={reload} showUnblock={!unblock} />}
-    {history && <History history={history} />}
-  </div>;
-}
-
-function ProposalCard({ api, account, proposal, disabled, history, groups, onUpdate, onReload, showUnblock }: {
-  api: Api; account: Account; proposal: Proposal;
-  groups: RiskGroup[];
-  disabled: boolean; history: RiskHistory | null; onUpdate: Update; onReload: () => void; showUnblock: boolean;
-}) {
-  const [version, setVersion] = useState(proposal);
-  const [fields, setFields] = useState(proposal.fields);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [conflict, setConflict] = useState(false);
-  const { riskId, status } = version;
-  const isAuthor = version.author.id === account.id;
-  const editable = isAuthor && (status === "DRAFT" || status === "RETURNED");
-  const reviewable = account.isReviewer && status === "IN_REVIEW";
-  const locked = disabled || busy || conflict;
-  const lastEvent = history?.events.filter((item) => item.versionId === version.versionId).at(-1);
-  const first = proposal.kind === "FIRST";
-  const completion = !first && fields.riskState !== "ACTIVE"
-    ? { riskState: fields.riskState, closureReason: fields.closureReason } : null;
-
-  async function run(operation: () => Promise<void>) {
-    setBusy(true);
-    setError("");
-    try {
-      await operation();
-    } catch (error) {
-      setError(errorMessage(error));
-      if (error instanceof ApiError && (error.code === "RISK_CONFLICT" || error.status === 404)) setConflict(true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function act(action: DraftAction, comment?: string, current = version) {
-    const result = await api.act(riskId, current, action, comment);
-    onUpdate(action === "approve" ? { riskId } : { riskId, proposal: { ...current, ...result } }, actionMessages[action]);
-  }
-
-  function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const submit = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "submit";
-    if (submit && ((first && (!fields.title?.trim() || !fields.cause?.trim() || !fields.possibleEvent?.trim()
-      || !fields.productConsequences?.trim() || !fields.likelihood || !fields.impact))
-      || (fields.riskState !== "ACTIVE" && !fields.closureReason?.trim()))) {
-      setError("Заполните поля со звёздочкой перед отправкой на ревью.");
-      return;
-    }
-    void run(async () => {
-      const saved = JSON.stringify(fields) === JSON.stringify(version.fields) ? version
-        : await api.saveDraft(version, completion ?? fields);
-      setVersion(saved);
-      if (submit) await act("submit", undefined, saved);
-      else onUpdate({ riskId, proposal: saved }, "Черновик сохранён.");
-    });
-  }
-
-  return <section className="panel risk-panel stack">
-    <header className="proposal-heading">
-      <div><div className="section-label">{first ? "Предложение нового риска" : completion ? "Предложение о завершении" : "Предложение правки"}</div>
-        <h2>{version.fields.title || "Без названия"}</h2><small>Автор · {version.author.displayName}</small></div>
-      <span className="badge">{proposalStatuses[status]}</span>
-    </header>
-    {lastEvent?.comment && <p className="notice"><strong>{events[lastEvent.action]}</strong><br />{lastEvent.comment}</p>}
-    {editable ? <form onSubmit={save}>
-      <fieldset className="stack" disabled={locked}>
-        {first && <GroupSelect groups={groups} value={fields.groupId ?? null}
-          onChange={(groupId) => setFields({ ...fields, groupId })} />}
-        {completion
-          ? <CompletionEditor fields={completion} onChange={(values) => setFields({ ...fields, ...values })} />
-          : <FieldEditor fields={fields} setFields={setFields} />}
-        <div className="actions">
-          <button className="primary" value="submit">Отправить на ревью</button>
-          <button value="save">Сохранить черновик</button>
-        </div>
-      </fieldset>
-    </form> : <>
-      {first && <dl className="detail-metrics"><div><dt>Группа</dt>
-        <dd>{groups.find(({ id }) => id === version.fields.groupId)?.name ?? noGroup}</dd></div></dl>}
-      {completion ? <dl className="details">
-        <div><dt>Состояние риска</dt><dd>{riskStates[completion.riskState]}</dd></div>
-        <div><dt>Причина завершения</dt><dd>{completion.closureReason || "—"}</dd></div>
-      </dl> : <FieldDetails fields={version.fields} />}
-    </>}
-    {error && <p className="error" role="alert">{error}</p>}
-    {conflict && <button onClick={onReload}>Обновить карточку</button>}
-    <div className="actions">
-      {reviewable && <button className="primary" disabled={locked} onClick={() => run(() => act("approve"))}>Утвердить</button>}
-      {isAuthor && !terminal(version) && <button disabled={locked} onClick={() => {
-        if (window.confirm("Отозвать предложение?")) void run(() => act("withdraw"));
-      }}>Отозвать предложение</button>}
+    {proposal && <ProposalCard key={`${proposal.versionId}/${loadedRefresh}`} api={api}
+      account={account} proposal={proposal} publishedTitle={snapshot?.title}
+      disabled={busy || conflict || editingPublished} groups={groups}
+      occurrenceSet={proposalOccurrences} onOccurrenceSet={setProposalOccurrences}
+      onCheckOccurrences={() => onTabChange("occurrences")}
+      onUpdate={onUpdate} onNotice={onNotice} onReload={reload} canUnblock={unblock?.versionId === proposal.versionId} />}
     </div>
-    {reviewable && <CommentAction label="Вернуть автору" disabled={locked} onSubmit={(comment) => run(() => act("return", comment))} />}
-    {showUnblock && account.isReviewer && proposal.kind === "FIRST" && (status === "IN_REVIEW" || status === "RETURNED")
-      && <CommentAction label="Закрыть предложение" disabled={locked} onSubmit={(comment) => run(() => act("unblock", comment))} />}
-  </section>;
-}
-
-function CommentAction({ label, disabled, onSubmit }: {
-  label: string; disabled: boolean; onSubmit: (comment: string) => void;
-}) {
-  const [comment, setComment] = useState("");
-  return <details className="disclosure">
-    <summary>{label}</summary>
-    <form className="stack" onSubmit={(event) => { event.preventDefault(); onSubmit(comment.trim()); }}>
-      <label>Пояснение<textarea rows={2} value={comment} required disabled={disabled}
-        onChange={(event) => setComment(event.target.value)} /></label>
-      <button disabled={disabled || !comment.trim()}>{label}</button>
-    </form>
-  </details>;
+    {first && proposalItems && <div role="tabpanel" aria-labelledby="risk-tab-occurrences" hidden={visibleTab !== "occurrences"}>
+      <RiskOccurrences key={`${proposal.versionId}/${proposal.status}`} api={api} riskId={riskId} account={account}
+        active={!!proposalOccurrences} initial={{ items: proposalItems, nextCursor: null }} onReload={reload}
+        proposal={{ address: proposal, current: proposalOccurrences, onChange: setProposalOccurrences }} />
+    </div>}
+    {!first && published && occurrences && <div role="tabpanel" aria-labelledby="risk-tab-occurrences" hidden={visibleTab !== "occurrences"}>
+      <RiskOccurrences api={api} riskId={riskId} account={account}
+        active={published.snapshot.riskState === "ACTIVE"} initial={occurrences} onReload={reload} />
+    </div>}
+    {(versionId ? proposal : history) && <div role="tabpanel" aria-labelledby="risk-tab-history" hidden={visibleTab !== "history"}>
+      {proposal ? <ProposalDiscussion proposal={proposal} /> : history && <History history={history} />}
+    </div>}
+  </div>;
 }
 
 function History({ history }: { history: RiskHistory }) {

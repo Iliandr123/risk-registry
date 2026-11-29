@@ -1,5 +1,6 @@
 import { useId } from "react";
 import type { Assignee, Category, CompletionFields, Fields, Priority, ProposalStatus, PublishedRisk, RiskState } from "./api";
+import { RiskFormField, type FieldErrors } from "./risk-form";
 
 export const categories: Record<Category, string> = { LOW: "Низкий", MEDIUM: "Средний", HIGH: "Высокий" };
 export const riskStates: Record<RiskState, string> = { ACTIVE: "Активен", REMOVED: "Снят", MATERIALIZED: "Реализовался" };
@@ -61,30 +62,36 @@ export function FieldDetails({ fields, owner, priority }: {
   </div>;
 }
 
-export function CompletionEditor({ fields, onChange }: {
+export function CompletionEditor({ fields, onChange, errors = {} }: {
   fields: CompletionFields; onChange: (fields: CompletionFields) => void;
+  errors?: FieldErrors;
 }) {
   return <>
-    <label>Состояние риска
-      <select value={fields.riskState} onChange={(event) => onChange({
+    <p className="muted">{draftRequirements}</p>
+    <RiskFormField name="riskState" label="Состояние риска" error={errors.riskState}>{(control) =>
+      <select {...control} value={fields.riskState} onChange={(event) => onChange({
         ...fields, riskState: event.target.value === "REMOVED" ? "REMOVED" : "MATERIALIZED",
       })}>
         <option value="REMOVED">{riskStates.REMOVED}</option>
         <option value="MATERIALIZED">{riskStates.MATERIALIZED}</option>
-      </select>
-    </label>
-    <label>Причина завершения *
-      <textarea rows={2} value={fields.closureReason ?? ""} onChange={(event) => onChange({
+      </select>}
+    </RiskFormField>
+    <RiskFormField name="closureReason" label="Причина завершения" required error={errors.closureReason}>{(control) =>
+      <textarea {...control} rows={2} value={fields.closureReason ?? ""} onChange={(event) => onChange({
         ...fields, closureReason: event.target.value || null,
-      })} />
-    </label>
+      })} />}
+    </RiskFormField>
   </>;
 }
 
-export function FieldEditor({ fields, setFields, published = false }: {
+const requiredFields = "Поля со звёздочкой обязательны.";
+const draftRequirements = "Поля со звёздочкой нужны для отправки на ревью. Черновик можно сохранить частично.";
+
+export function FieldEditor({ fields, setFields, published = false, errors = {} }: {
   fields: Fields;
   setFields: (fields: Fields) => void;
   published?: boolean;
+  errors?: FieldErrors;
 }) {
   const id = useId();
   const [likelihood, impact] = [fields.likelihood, fields.impact];
@@ -96,42 +103,53 @@ export function FieldEditor({ fields, setFields, published = false }: {
       setFields({ ...fields, [key]: event.target.value || null }) };
   }
 
-  function scoreInput(key: "likelihood" | "impact", description: string) {
-    return <input type="number" required={published} min={1} max={10} step={1} value={fields[key] ?? ""} aria-describedby={description}
-      onChange={(event) => setFields({ ...fields, [key]: event.target.value === "" ? null : event.target.valueAsNumber })} />;
+  function scoreInput(key: "likelihood" | "impact", label: string) {
+    return <RiskFormField name={key} label={label} required error={errors[key]} description={id + "-" + key + "-guide"}>{(control) =>
+      <input {...control} type="number" min={1} max={10} step={1} value={fields[key] ?? ""}
+        onChange={(event) => setFields({ ...fields, [key]: event.target.value === "" ? null : event.target.valueAsNumber })} />}
+    </RiskFormField>;
   }
 
   return <>
-    {!published && <p className="muted">Поля со звёздочкой нужны для отправки на ревью. Черновик можно сохранить частично.</p>}
-    <label>Название *<input required={published} {...textInput("title")} /></label>
-    {textFields.map(([key, label]) => <label key={key}><span id={id + key}>{label} *</span>
-      <textarea aria-labelledby={id + key} required={published} rows={2} {...textInput(key)} /></label>)}
+    <p className="muted">{published ? requiredFields : draftRequirements}</p>
+    <RiskFormField name="title" label="Название" required error={errors.title}>{(control) =>
+      <input {...control} {...textInput("title")} />}
+    </RiskFormField>
+    {textFields.map(([key, label]) => <RiskFormField key={key} name={key} label={label} required error={errors[key]}>{(control) =>
+      <textarea {...control} rows={2} {...textInput(key)} />}
+    </RiskFormField>)}
     <div className="form-grid">
       <div className="stack">
-        <label>Вероятность *{scoreInput("likelihood", id + "-likelihood-guide")}</label>
+        {scoreInput("likelihood", "Вероятность")}
         <small id={id + "-likelihood-guide"}>На ближайшие три месяца. 1 ≈ 10%, 5 ≈ 50%, 10 ≈ 100%.</small>
       </div>
       <div className="stack">
-        <label>Влияние *{scoreInput("impact", id + "-impact-guide")}</label>
+        {scoreInput("impact", "Влияние")}
         <small id={id + "-impact-guide"}>1 — единичное неудобство, 3 — ограниченное ухудшение, 5 — существенное ухудшение ключевого сценария,
           7 — недоступность ключевого сценария для многих, 10 — угроза жизнеспособности продукта.</small>
       </div>
     </div>
     <p className="muted">Учитывайте действующие меры. Запланированные меры учитываются после внедрения.</p>
     {priority && <p><PriorityBadge priority={priority} /></p>}
-    <label><span id={id + "-decision-note"}>Решение и меры</span>
-      <textarea aria-labelledby={id + "-decision-note"} rows={3} {...textInput("decisionNote")} /></label>
-    <label>Ссылка на трекер<input type="url" {...textInput("trackerUrl")} /></label>
+    <RiskFormField name="decisionNote" label="Решение и меры" error={errors.decisionNote}>{(control) =>
+      <textarea {...control} rows={3} {...textInput("decisionNote")} />}
+    </RiskFormField>
+    <RiskFormField name="trackerUrl" label="Ссылка на трекер" error={errors.trackerUrl}>{(control) =>
+      <input {...control} type="url" {...textInput("trackerUrl")} />}
+    </RiskFormField>
     {!published && <>
-      <label><span id="draft-state">Состояние риска</span><select aria-labelledby="draft-state" value={fields.riskState} onChange={(event) => {
+      <RiskFormField name="riskState" label="Состояние риска" error={errors.riskState}>{(control) =>
+        <select {...control} value={fields.riskState} onChange={(event) => {
         const riskState = event.target.value as RiskState;
         setFields({ ...fields, riskState, closureReason: riskState === "ACTIVE" ? null : fields.closureReason });
       }}>
         {Object.entries(riskStates).filter(([value]) => value === "ACTIVE" || value === fields.riskState)
           .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select></label>
-      {fields.riskState !== "ACTIVE" && <label><span id="closure-reason">Причина завершения *</span>
-        <textarea aria-labelledby="closure-reason" rows={2} {...textInput("closureReason")} /></label>}
+        </select>}
+      </RiskFormField>
+      {fields.riskState !== "ACTIVE" && <RiskFormField name="closureReason" label="Причина завершения" required error={errors.closureReason}>{(control) =>
+        <textarea {...control} rows={2} {...textInput("closureReason")} />}
+      </RiskFormField>}
     </>}
   </>;
 }

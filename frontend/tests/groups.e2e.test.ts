@@ -134,6 +134,13 @@ test("API групп рисков: справочник, публикация, �
     return (await read<Schemas["PublishedRiskList"]>(await other.send(`/risks?${query}`), 200, "listRisks")).items;
   };
   const ids = async (filter: Record<string, string>) => (await list(filter)).map((item) => item.riskId).sort();
+  const queue = async () =>
+    (await read<Schemas["ReviewQueueList"]>(await reviewer.send("/risks?view=review"), 200, "listRisks")).items;
+  async function assertQueueGroup(proposal: Draft, expected: Group | null) {
+    const row = (await queue()).find((item) => item.versionId === proposal.versionId);
+    assert.ok(row);
+    assert.deepEqual(row.group, expected);
+  }
 
   await error(await author.send("/risks", "POST", { ...fields, groupId: randomUUID() }), 400, "INVALID_REQUEST", "createRisk");
   const draft = await create({ ...fields, groupId: firstGroup.id });
@@ -153,7 +160,13 @@ test("API групп рисков: справочник, публикация, �
   const saved = await read<Proposal>(await save(path, chosen, { decisionNote: "Уточнение" }), 200, "saveRiskDraft");
   assert.equal(saved.fields.groupId, firstGroup.id);
   const submitted = await submit(path, saved);
+  await assertQueueGroup(submitted, firstGroup);
+  for (const actor of [author, other, admin]) {
+    await error(await actor.send("/risks?view=review"), 403, "FORBIDDEN", "listRisks");
+  }
+  const mine = await read<Schemas["ProposalList"]>(await author.send("/risks?view=mine"), 200, "listRisks");
   const inReview = await read<Proposal>(await reviewer.send(`${path}/draft`), 200, "getRiskDraft");
+  assert.deepEqual(mine.items.find((item) => item.versionId === submitted.versionId), inReview);
   assert.equal(inReview.fields.groupId, firstGroup.id);
   assert.equal((await other.send(`${path}/draft`)).status, 404);
   assert.equal((await other.send(path)).status, 404);
@@ -166,11 +179,30 @@ test("API групп рисков: справочник, публикация, �
   const ungrouped = await create({ ...fields, title: `Без назначения ${suffix}` });
   assert.equal(ungrouped.fields.groupId, null);
   const ungroupedPath = `/risks/${ungrouped.riskId}`;
-  assert.equal((await action(ungroupedPath, "approve", await submit(ungroupedPath, ungrouped))).status, 200);
+  const ungroupedSubmitted = await submit(ungroupedPath, ungrouped);
+  await assertQueueGroup(ungroupedSubmitted, null);
+  assert.equal((await action(ungroupedPath, "approve", ungroupedSubmitted)).status, 200);
   assert.equal((await card(ungroupedPath)).group, null);
   assert.equal((await history(ungroupedPath)).events.find((event) => event.action === "APPROVE")?.initialGroupName, null);
   assert.deepEqual(await ids({ group: "ungrouped" }), [ungrouped.riskId]);
   assert.deepEqual(await ids({ group: firstGroup.id, category: "MEDIUM", assignee: "needs-assignment" }), [draft.riskId]);
+  const reviewFilters = { group: firstGroup.id, category: "MEDIUM", assignee: "needs-assignment", reviewRequired: "true" };
+  assert.deepEqual(await ids(reviewFilters), []);
+  const due = await read<Published>(await reviewer.send(path, "PATCH", {
+    expectedPublishedVersionId: initial.snapshot.versionId, fields: {},
+    expectedManualReviewDate: null, manualReviewDate: initial.assessment.date,
+  }), 200, "updatePublishedRisk");
+  assert.deepEqual(await ids(reviewFilters), [draft.riskId]);
+  const mismatchedFilters: Record<string, string>[] = [
+    { group: secondGroup.id }, { category: "LOW" }, { assignee: author.member.id }, { q: ungrouped.fields.title! },
+  ];
+  for (const changed of mismatchedFilters) {
+    assert.deepEqual(await ids({ ...reviewFilters, ...changed }), []);
+  }
+  await read<Published>(await reviewer.send(path, "PATCH", {
+    expectedPublishedVersionId: due.snapshot.versionId, fields: {},
+    expectedManualReviewDate: due.assessment.manualReviewDate, manualReviewDate: null,
+  }), 200, "updatePublishedRisk");
   assert.deepEqual(await ids({ group: firstGroup.id, category: "LOW" }), []);
   assert.deepEqual(await ids({ group: firstGroup.id, q: ungrouped.fields.title! }), []);
   assert.deepEqual(await ids({ group: randomUUID() }), []);
@@ -183,7 +215,8 @@ test("API групп рисков: справочник, публикация, �
   await error(await move(path, null, 1, author), 403, "FORBIDDEN", "updateRiskGroup");
   await error(await move(path, null, 1, reviewer, false), 403, "CSRF_REJECTED", "updateRiskGroup");
   await error(await move(path, randomUUID(), 1), 400, "INVALID_REQUEST", "updateRiskGroup");
-  const edit = await openCompletion(path, initial);
+  const beforeCompletion = await card(path);
+  const edit = await openCompletion(path, beforeCompletion);
   assert.equal(Object.hasOwn(edit.fields, "groupId"), false);
   await error(await save(path, edit, { groupId: null }), 400, "INVALID_REQUEST", "saveRiskDraft");
   const [winner, stale] = (await Promise.all([move(path, secondGroup.id, 1), move(path, secondGroup.id, 1, admin)]))
@@ -192,14 +225,14 @@ test("API групп рисков: справочник, публикация, �
   await error(stale, 409, "RISK_CONFLICT", "updateRiskGroup");
   assert.equal(moved.groupRevision, 2);
   assert.deepEqual(moved.group, secondGroup);
-  assert.deepEqual(moved.snapshot, initial.snapshot);
-  assert.deepEqual(moved.assessment, initial.assessment);
+  assert.deepEqual(moved.snapshot, beforeCompletion.snapshot);
+  assert.deepEqual(moved.assessment, beforeCompletion.assessment);
   assert.equal(moved.hasOpenDraft, true);
   assert.deepEqual(await read<Proposal>(await author.send(`${path}/draft`), 200, "getRiskDraft"), edit);
   assert.deepEqual(await read<Published>(await move(path, secondGroup.id, 2, admin), 200, "updateRiskGroup"), await card(path));
   const firstMove = (await history(path)).events.filter((event) => event.action === "GROUP_CHANGED");
   assert.equal(firstMove.length, 1);
-  assert.equal(firstMove[0].versionId, initial.snapshot.versionId);
+  assert.equal(firstMove[0].versionId, beforeCompletion.snapshot.versionId);
   assert.ok([reviewer.member.id, admin.member.id].includes(firstMove[0].actor!.id));
   assert.equal(firstMove[0].previousGroupName, renamedFirst.name);
   assert.equal(firstMove[0].newGroupName, tips);
@@ -231,21 +264,25 @@ test("API групп рисков: справочник, публикация, �
     assigneeId: author.member.id, expectedAssignmentRevision: chosenAgain.assignmentRevision,
   }), 200, "updateRiskAssignment");
   const finish = await closing(path, chosenAgain);
+  await assertQueueGroup(finish, renamedSecond);
+  const beforeApproval = await read<Published>(await move(path, firstGroup.id, 4), 200, "updateRiskGroup");
+  await assertQueueGroup(finish, renamedFirst);
   const [transfer, approval] = await Promise.all([
-    move(path, firstGroup.id, 4), action(path, "approve", finish),
+    move(path, secondGroup.id, beforeApproval.groupRevision), action(path, "approve", finish),
   ]);
   assert.equal(approval.status, 200);
   assert.equal(Object.hasOwn((await history(path)).events.filter((event) => event.action === "APPROVE").at(-1)!,
     "initialGroupName"), false);
-  const archivedGroup = transfer.status === 200 ? renamedFirst : renamedSecond;
+  const archivedGroup = transfer.status === 200 ? renamedSecond : renamedFirst;
   if (transfer.status === 200) {
-    assert.equal((await read<Published>(transfer, 200, "updateRiskGroup")).groupRevision, 5);
+    assert.equal((await read<Published>(transfer, 200, "updateRiskGroup")).groupRevision,
+      beforeApproval.groupRevision + 1);
   } else {
     await error(transfer, 409, "RISK_CONFLICT", "updateRiskGroup");
   }
   const archived = await card(path);
   assert.equal(archived.snapshot.riskState, "REMOVED");
-  assert.equal(archived.groupRevision, transfer.status === 200 ? 5 : 4);
+  assert.equal(archived.groupRevision, beforeApproval.groupRevision + Number(transfer.status === 200));
   assert.deepEqual(archived.group, archivedGroup);
   await error(await move(path, null, archived.groupRevision, admin), 409, "RISK_CONFLICT", "updateRiskGroup");
   assert.equal((await action(ungroupedPath, "approve", await closing(ungroupedPath, await card(ungroupedPath)))).status, 200);

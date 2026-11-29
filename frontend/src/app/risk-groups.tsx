@@ -12,15 +12,19 @@ export function GroupOptions({ groups }: { groups: RiskGroup[] }) {
   return groups.toSorted(byGroupName).map(({ id, name }) => <option key={id} value={id}>{name}</option>);
 }
 
-export function GroupSelect({ groups, value, onChange }: {
+export function GroupSelect({ groups, value, onChange, error }: {
   groups: RiskGroup[]; value: string | null; onChange: (value: string | null) => void;
+  error?: string;
 }) {
   const labelId = useId();
   return <label><span id={labelId}>Группа риска</span>
-    <select aria-labelledby={labelId} value={value ?? ""} onChange={(event) => onChange(event.target.value || null)}>
+    <select name="groupId" aria-labelledby={labelId} aria-invalid={error ? true : undefined}
+      aria-describedby={error ? labelId + "-error" : undefined} value={value ?? ""}
+      onChange={(event) => onChange(event.target.value || null)}>
       <option value="">{noGroup}</option>
       <GroupOptions groups={groups} />
     </select>
+    {error && <small id={labelId + "-error"} className="field-error">{error}</small>}
   </label>;
 }
 

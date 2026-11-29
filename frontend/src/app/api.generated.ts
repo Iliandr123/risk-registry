@@ -255,7 +255,7 @@ export interface paths {
          *     риски по убыванию балла, затем по названию. Поиск и фильтры применяются к этим
          *     двум представлениям. mine показывает только версии текущего автора, включая
          *     результаты отзыва и закрытия. review доступно ревьюеру и показывает отправленные
-         *     версии в очереди. История возвращённых и выбывших версий доступна по правилам
+         *     версии в очереди вместе с группой каждой строки. История возвращённых и выбывших версий доступна по правилам
          *     видимости в GET /risks/{id}/history.
          */
         get: operations["listRisks"];
@@ -512,6 +512,8 @@ export interface paths {
          * Прочитать незавершённую версию
          * @description Черновик доступен автору. Отправленная и возвращённая версии доступны автору
          *     и ревьюерам. Запрос чужого приватного черновика возвращает 404, в том числе ревьюеру.
+         *     При возврате ревьюер получает поля последней отправки. Если снимок отсутствует,
+         *     этот адрес возвращает 404, а адрес конкретного предложения показывает статус и историю.
          *     После публикации операция возвращает открытое предложение о завершении.
          *     Выбор группы первого предложения виден только тем, кому доступно само предложение.
          */
@@ -541,6 +543,8 @@ export interface paths {
          *     RiskCompletionFields. Недопустимое поле или значение возвращает 400.
          *     Версия на ревью, смена версии или устаревший номер изменения дают 409
          *     для участника, имевшего право сохранить переданную версию.
+         *     Поле responseDraft задаёт приватный ответ на последнее замечание и
+         *     допускается только для RETURNED. Пропуск сохраняет черновик, null очищает.
          */
         patch: operations["saveRiskDraft"];
         trace?: never;
@@ -560,8 +564,11 @@ export interface paths {
         put?: never;
         /**
          * Выполнить действие над предложением
-         * @description - submit — автор отправляет DRAFT или RETURNED. Для первого предложения
-         *       обязательны название, причина, возможное событие, последствия для продукта
+         * @description - submit — отправка ранее сохранённых полей для существующих клиентов.
+         *       Для атомарной отправки с проверкой состава случаев и подтверждением
+         *       результата предназначен submitRiskProposal. Автор отправляет DRAFT или
+         *       RETURNED. Для первого предложения обязательны название, причина,
+         *       возможное событие, последствия для продукта
          *       и оценки. Для завершения обязательны REMOVED или MATERIALIZED и непустая
          *       причина в closureReason.
          *     - return — ревьюер возвращает IN_REVIEW автору. Требуется непустой comment.
@@ -586,6 +593,180 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/risks/{id}/proposals/{versionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Прочитать конкретное предложение
+         * @description Чтение не зависит от наличия предложения в очереди и работает после
+         *     утверждения, отзыва и закрытия. Доступно автору, а ревьюерам — после
+         *     первой отправки. Для чужой приватной версии, отсутствующей версии или
+         *     несовпадающей пары идентификаторов возвращается 404.
+         *     Автор в DRAFT и RETURNED получает текущие поля. Ревьюер при возврате
+         *     видит текущий статус и только последний снимок отправки. Если последняя
+         *     отправка была до появления снимков, доступны статус и история.
+         *     Приватный ответ до отправки видит только автор. Обсуждение, снимки и
+         *     сравнение доступны по правам предложения, в том числе после публикации.
+         *     Публичная карточка и общий список не включают эти данные.
+         */
+        get: operations["getRiskProposal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risks/{id}/proposals/{versionId}/submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Атомарно сохранить и отправить предложение на ревью
+         * @description Только автор DRAFT или RETURNED. Для первого предложения после применения
+         *     полей обязательны название, причина, возможное событие, последствия для
+         *     продукта и оценки. Для завершения обязательны REMOVED или MATERIALIZED и
+         *     непустая причина в closureReason. Поля и ответ используют правила
+         *     сохранения черновика. Ответ при повторной отправке связывается с последним
+         *     событием RETURN, после чего приватный черновик ответа очищается.
+         *     Под блокировкой риска сервер проверяет ревизии, сохраняет поля и ответ,
+         *     записывает одно событие SUBMIT и неизменяемый снимок, переводит версию
+         *     в IN_REVIEW и сохраняет подтверждение. Ошибка не меняет эти данные.
+         *     Для той же пары риска и версии, автора и operationId повтор идентичного
+         *     запроса возвращает исходное подтверждение даже после смены статуса.
+         *     Повтор с изменённым содержимым возвращает 409 OPERATION_CONFLICT.
+         *     После явного отказа исправленный запрос использует новый operationId.
+         */
+        post: operations["submitRiskProposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risks/{id}/proposals/{versionId}/submissions/{operationId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+                operationId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Проверить результат конкретной отправки
+         * @description Только автор операции может получить первоначальное подтверждение,
+         *     включая после смены статуса. Неизвестная или недоступная операция даёт 404.
+         *     Если подтверждения нет после сбоя связи, можно повторить исходный запрос
+         *     с тем же operationId и теми же данными.
+         */
+        get: operations["getRiskProposalSubmission"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risks/{id}/proposals/{versionId}/occurrences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Прочитать текущие случаи первого предложения
+         * @description Доступно только автору первого предложения в DRAFT или RETURNED.
+         *     Отправленные случаи доступны по правам снимка при адресном чтении
+         *     предложения. Для опубликованного риска действуют публичные адреса.
+         *     Недоступная версия даёт 404, выход из редактируемого статуса для автора
+         *     даёт 409 RISK_CONFLICT.
+         */
+        get: operations["listRiskProposalOccurrences"];
+        put?: never;
+        /**
+         * Добавить случай первого предложения
+         * @description Только автор первого предложения в DRAFT или RETURNED. Для отсутствующей
+         *     или недоступной версии возвращается 404. Право, точная версия и статус
+         *     проверяются под блокировкой риска. Просроченное действие автора после
+         *     отправки, утверждения, отзыва или закрытия даёт 409 RISK_CONFLICT.
+         *     Случай сохраняется с автором и временем. При успехе ревизия набора
+         *     увеличивается. При первой публикации команда видит ту же запись.
+         */
+        post: operations["createRiskProposalOccurrence"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risks/{id}/proposals/{versionId}/occurrences/{occurrenceId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+                occurrenceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Удалить случай первого предложения
+         * @description Действуют те же права, проверки версии, статуса и ревизии случая, что
+         *     при исправлении. При успехе увеличивается ревизия набора. Событие в
+         *     историю не добавляется.
+         */
+        delete: operations["deleteRiskProposalOccurrence"];
+        options?: never;
+        head?: never;
+        /**
+         * Исправить случай первого предложения
+         * @description Только автор первого предложения в DRAFT или RETURNED. После отправки,
+         *     утверждения, отзыва или закрытия действие автора даёт 409 RISK_CONFLICT.
+         *     Устаревшая ревизия случая даёт 409 OCCURRENCE_REVISION_CONFLICT.
+         *     При успехе увеличиваются ревизия случая и ревизия набора. Автор и время
+         *     создания сохраняются. Событие в историю не добавляется.
+         */
+        patch: operations["updateRiskProposalOccurrence"];
         trace?: never;
     };
     "/risks/{id}/assessment/confirm": {
@@ -731,6 +912,11 @@ export interface components {
          * @description Ревизия случая начинается с 1 и увеличивается при исправлении.
          */
         RiskOccurrenceRevision: number;
+        /**
+         * Format: int64
+         * @description Ревизия набора начинается с 1 и увеличивается при каждом успешном добавлении, исправлении или удалении случая.
+         */
+        RiskOccurrenceSetRevision: number;
         /** @description Непрозрачный указатель позиции в списке. Недопустимый курсор даёт 400. */
         RiskOccurrenceCursor: string;
         /**
@@ -767,6 +953,16 @@ export interface components {
             /** @description Курсор следующей страницы или null, если список закончился. */
             nextCursor: components["schemas"]["RiskOccurrenceCursor"] | null;
         };
+        RiskProposalOccurrenceSetVersion: {
+            occurrenceSetRevision: components["schemas"]["RiskOccurrenceSetRevision"];
+        };
+        RiskProposalOccurrenceSet: {
+            /** @description Случаи по убыванию времени создания, затем по убыванию ID. */
+            items: components["schemas"]["RiskOccurrence"][];
+        } & components["schemas"]["RiskProposalOccurrenceSetVersion"];
+        RiskProposalOccurrenceWriteResult: {
+            occurrence: components["schemas"]["RiskOccurrence"];
+        } & components["schemas"]["RiskProposalOccurrenceSetVersion"];
         PublishedRiskPatchFields: {
             title?: components["schemas"]["NonBlankText"];
             cause?: components["schemas"]["NonBlankText"];
@@ -822,7 +1018,29 @@ export interface components {
             expectedRevision: components["schemas"]["Revision"];
             /** @description Допустимая схема зависит от вида предложения на сервере. */
             fields: components["schemas"]["DraftFields"] | components["schemas"]["RiskCompletionFields"];
+            responseDraft?: components["schemas"]["ProposalResponseDraft"];
         };
+        /** @description Приватный ответ автора на последнее замечание. Допускается только в RETURNED. Null очищает ответ, пропуск сохраняет его. */
+        ProposalResponseDraft: components["schemas"]["NonBlankText"] | null;
+        SubmitRiskProposalRequest: {
+            operationId: components["schemas"]["Id"];
+            expectedRevision: components["schemas"]["Revision"];
+            /** @description Обязательно для первого предложения. Для завершения поле должно отсутствовать. */
+            expectedOccurrenceSetRevision?: components["schemas"]["RiskOccurrenceSetRevision"];
+            /** @description Пропущенные поля сохраняют значения. Пустой объект позволяет отправить ранее сохранённые поля. */
+            fields: components["schemas"]["SaveDraftRequest"]["fields"];
+            responseDraft?: components["schemas"]["ProposalResponseDraft"];
+        };
+        ProposalSubmissionConflictError: {
+            /**
+             * @description PROPOSAL_REVISION_CONFLICT — устарела ревизия предложения.
+             *     OCCURRENCE_SET_REVISION_CONFLICT — изменился набор случаев, нужна сверка.
+             *     OPERATION_CONFLICT — идентификатор уже принят с другим содержимым.
+             *     RISK_CONFLICT — текущее состояние не допускает отправку.
+             * @enum {string}
+             */
+            code?: "PROPOSAL_REVISION_CONFLICT" | "OCCURRENCE_SET_REVISION_CONFLICT" | "OPERATION_CONFLICT" | "RISK_CONFLICT";
+        } & components["schemas"]["Error"];
         DraftActionRequest: {
             versionId: components["schemas"]["Id"];
             expectedRevision: components["schemas"]["Revision"];
@@ -836,7 +1054,76 @@ export interface components {
             status: components["schemas"]["ProposalStatus"];
         };
         DraftActionResult: components["schemas"]["ProposalIdentity"];
-        Proposal: {
+        RiskProposalSubmissionResult: {
+            operationId: components["schemas"]["Id"];
+            /** @constant */
+            status?: "IN_REVIEW";
+            /** Format: date-time */
+            submittedAt: string;
+        } & components["schemas"]["ProposalIdentity"];
+        RiskProposalDetails: {
+            /** @enum {string} */
+            kind: "FIRST" | "EDIT";
+            author: components["schemas"]["Participant"];
+            /** @description Только для автора в DRAFT и RETURNED, включая groupId для первого предложения. */
+            editableFields?: components["schemas"]["ProposalFields"];
+            /** @description Только для автора в RETURNED. Null означает, что ответ не сохранён. */
+            responseDraft?: components["schemas"]["ProposalResponseDraft"];
+            /** @description Доступные события этой версии в хронологическом порядке, включая замечания и отправленные ответы. */
+            events: components["schemas"]["ProposalReviewEvent"][];
+            /** @description Null, если отправок ещё не было или последняя отправка была до появления снимков. */
+            latestSubmission: components["schemas"]["RiskProposalSubmissionSnapshot"] | null;
+            /** @description Null, если нет снимка хотя бы одной из двух последних отправок этой версии. */
+            comparison: components["schemas"]["RiskProposalSubmissionComparison"] | null;
+        } & components["schemas"]["ProposalIdentity"];
+        ProposalReviewEvent: {
+            id: components["schemas"]["RiskEventId"];
+            actor: components["schemas"]["Participant"] | null;
+            /** @enum {string} */
+            action: "SUBMIT" | "RETURN" | "APPROVE" | "WITHDRAW" | "UNBLOCK" | "EDIT_CLOSED_BY_MIGRATION";
+            /** Format: date-time */
+            occurredAt: string;
+            comment: string | null;
+            /** @description Отправленный ответ. Поле присутствует только у SUBMIT с ответом на возврат. */
+            reply?: {
+                returnEventId: components["schemas"]["RiskEventId"];
+                text: components["schemas"]["NonBlankText"];
+            };
+        };
+        /** @description Десятичное представление ID события без потери точности. */
+        RiskEventId: string;
+        RiskProposalSubmissionSnapshot: {
+            eventId: components["schemas"]["RiskEventId"];
+            /** @description Значимые поля первого предложения или состояние и причина завершения. */
+            fields: components["schemas"]["ProposalFields"] | components["schemas"]["RiskCompletionFields"];
+            /** @description Группа первого предложения с названием на момент отправки или null. */
+            group: components["schemas"]["RiskGroup"] | null;
+            /** @description Случаи первого предложения на момент отправки. Для завершения список пуст. */
+            occurrences: components["schemas"]["RiskOccurrence"][];
+        };
+        /** @description Пустые списки означают, что поля и случаи не изменились. */
+        RiskProposalSubmissionComparison: {
+            previousEventId: components["schemas"]["RiskEventId"];
+            currentEventId: components["schemas"]["RiskEventId"];
+            /** @description Одно различие на изменившееся поле. Группа сравнивается по ID, значения содержат имена из снимков. */
+            fields: components["schemas"]["ProposalFieldChange"][];
+            addedOccurrences: components["schemas"]["RiskOccurrence"][];
+            /** @description Случаи с тем же ID и изменившимся текстом или ссылкой. */
+            changedOccurrences: {
+                before: components["schemas"]["RiskOccurrence"];
+                after: components["schemas"]["RiskOccurrence"];
+            }[];
+            removedOccurrences: components["schemas"]["RiskOccurrence"][];
+        };
+        ProposalFieldChange: {
+            /** @enum {string} */
+            field: "title" | "cause" | "possibleEvent" | "productConsequences" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "group" | "riskState" | "closureReason";
+            before: components["schemas"]["ProposalFieldValue"];
+            after: components["schemas"]["ProposalFieldValue"];
+        };
+        ProposalFieldValue: string | components["schemas"]["ScoreInput"] | components["schemas"]["RiskGroup"] | null;
+        Proposal: components["schemas"]["ProposalData"];
+        ProposalData: {
             /** @enum {string} */
             kind: "FIRST" | "EDIT";
             author: components["schemas"]["Participant"];
@@ -844,9 +1131,21 @@ export interface components {
         } & (components["schemas"]["ProposalIdentity"] & unknown);
         ProposalFields: WithRequired<components["schemas"]["DraftFields"], "title" | "cause" | "possibleEvent" | "productConsequences" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "riskState" | "closureReason">;
         ProposalList: {
-            /** @enum {string} */
-            view: "mine" | "review";
+            /** @constant */
+            view: "mine";
             items: components["schemas"]["Proposal"][];
+        };
+        ReviewQueueItem: {
+            /**
+             * @description Группа первого предложения или текущая группа опубликованного риска
+             *     для предложения о завершении. null означает отсутствие группы.
+             */
+            group: components["schemas"]["RiskGroup"] | null;
+        } & components["schemas"]["ProposalData"];
+        ReviewQueueList: {
+            /** @constant */
+            view: "review";
+            items: components["schemas"]["ReviewQueueItem"][];
         };
         UnblockMetadata: {
             versionId: components["schemas"]["Id"];
@@ -1113,6 +1412,33 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description Конфликт ревизии предложения, ревизии набора случаев, идентификатора операции или статуса */
+        ProposalSubmissionConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ProposalSubmissionConflictError"];
+            };
+        };
+        /** @description Ревизия случая устарела или предложение больше нельзя редактировать */
+        ProposalOccurrenceConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "code": "OCCURRENCE_REVISION_CONFLICT",
+                 *       "message": "Случай изменился. Обновите список."
+                 *     }
+                 */
+                "application/json": {
+                    /** @enum {unknown} */
+                    code?: "OCCURRENCE_REVISION_CONFLICT" | "RISK_CONFLICT";
+                } & components["schemas"]["Error"];
+            };
+        };
         /** @description Превышен лимит попыток входа */
         LoginRateLimited: {
             headers: {
@@ -1145,6 +1471,8 @@ export interface components {
         AccountId: components["schemas"]["Id"];
         /** @description Постоянный ID риска */
         RiskId: components["schemas"]["Id"];
+        /** @description ID конкретной версии предложения */
+        ProposalVersionId: components["schemas"]["Id"];
     };
     requestBodies: {
         RiskGroupName: {
@@ -1535,6 +1863,12 @@ export interface operations {
                  *     Фильтр применяется вместе с поиском и остальными фильтрами.
                  */
                 group?: components["schemas"]["Id"] | "ungrouped";
+                /**
+                 * @description Только для active. Значение true включает риски, которым требуется пересмотр
+                 *     по действующему сроку, с учётом ручной даты. Применяется вместе с остальными фильтрами.
+                 *     Другие значения или использование в других представлениях отклоняются.
+                 */
+                reviewRequired?: "true";
             };
             header?: never;
             path?: never;
@@ -1548,7 +1882,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PublishedRiskList"] | components["schemas"]["ProposalList"];
+                    "application/json": components["schemas"]["PublishedRiskList"] | components["schemas"]["ProposalList"] | components["schemas"]["ReviewQueueList"];
                 };
             };
             400: components["responses"]["InvalidRequest"];
@@ -1991,6 +2325,231 @@ export interface operations {
             403: components["responses"]["ForbiddenOrCsrfRejected"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["RiskConflict"];
+        };
+    };
+    getRiskProposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Текущее состояние конкретного предложения и доступные данные */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskProposalDetails"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    submitRiskProposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitRiskProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Подтверждение исходной отправки */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskProposalSubmissionResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenOrCsrfRejected"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ProposalSubmissionConflict"];
+        };
+    };
+    getRiskProposalSubmission: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+                operationId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Найденное подтверждение исходной отправки */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskProposalSubmissionResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listRiskProposalOccurrences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Текущие случаи и ревизия всего набора, прочитанные согласованно */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskProposalOccurrenceSet"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RiskConflict"];
+        };
+    };
+    createRiskProposalOccurrence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRiskOccurrenceRequest"];
+            };
+        };
+        responses: {
+            /** @description Созданный случай и новая ревизия набора */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskProposalOccurrenceWriteResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenOrCsrfRejected"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RiskConflict"];
+        };
+    };
+    deleteRiskProposalOccurrence: {
+        parameters: {
+            query: {
+                expectedRevision: components["schemas"]["RiskOccurrenceRevision"];
+            };
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+                occurrenceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Случай удалён, возвращена новая ревизия набора */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskProposalOccurrenceSetVersion"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenOrCsrfRejected"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ProposalOccurrenceConflict"];
+        };
+    };
+    updateRiskProposalOccurrence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Постоянный ID риска */
+                id: components["parameters"]["RiskId"];
+                /** @description ID конкретной версии предложения */
+                versionId: components["parameters"]["ProposalVersionId"];
+                occurrenceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRiskOccurrenceRequest"];
+            };
+        };
+        responses: {
+            /** @description Исправленный случай и новая ревизия набора */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskProposalOccurrenceWriteResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenOrCsrfRejected"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ProposalOccurrenceConflict"];
         };
     };
     confirmRiskAssessment: {

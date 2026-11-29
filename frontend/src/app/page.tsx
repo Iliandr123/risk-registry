@@ -2,7 +2,7 @@ import { headers } from "next/headers";
 import { ApiError, createApi, errorMessage } from "./api";
 import { Home, type InitialPage } from "./home";
 import { readCard } from "./read-card";
-import { registerUrl, sections, type Query } from "./navigation";
+import { cardTab, registerUrl, sections, type Query } from "./navigation";
 import { upstream } from "./upstream";
 
 export default async function Page({ searchParams }: { searchParams: Promise<Query> }) {
@@ -15,7 +15,11 @@ export default async function Page({ searchParams }: { searchParams: Promise<Que
   try {
     const account = await api.profile();
     initial = { session: account, view };
-    if ((view === "review" && !account.isReviewer) || (view === "accounts" && !account.isAdmin)) {
+    const selection = typeof query.risk === "string"
+      ? { riskId: query.risk, versionId: typeof query.version === "string" ? query.version : undefined }
+      : undefined;
+    const reviewUnavailable = view === "review" && !account.isReviewer;
+    if ((reviewUnavailable && !selection?.versionId) || (view === "accounts" && !account.isAdmin)) {
       initial = { ...initial, error: "Раздел недоступен для вашей роли." };
     } else if (view === "accounts") {
       initial.accounts = await api.accounts();
@@ -24,25 +28,14 @@ export default async function Page({ searchParams }: { searchParams: Promise<Que
     } else if (view !== "password") {
       const listQuery = registerUrl(view, query);
       const [list, participants, groups] = await Promise.all([
-        api.risks(listQuery), api.participants(), api.groups(),
+        reviewUnavailable ? { view: "review" as const, items: [] } : api.risks(listQuery),
+        api.participants(), api.groups(),
       ]);
       initial.register = { list, participants, groups, filters: Object.fromEntries(listQuery) };
-      if (typeof query.risk === "string") {
-        const proposal = (list.view === "mine" || list.view === "review")
-          ? list.items.find((item) => item.riskId === query.risk && item.versionId === query.version)
-          : undefined;
-        if (list.view === "active" || list.view === "archive" || proposal || query.version === undefined) {
-          const selection = { riskId: query.risk, proposal };
-          const card = await readCard(api, selection, account.id);
-          if (list.view === "active" || list.view === "archive" || proposal || card.published) {
-            initial.register.card = card;
-            initial.register.selection = selection;
-          } else {
-            initial.error = "Опубликованная карточка недоступна.";
-          }
-        } else {
-          initial.error = "Предложение больше недоступно в этом разделе.";
-        }
+      if (selection) {
+        initial.register.card = await readCard(api, selection);
+        initial.register.selection = selection;
+        initial.register.tab = cardTab(query.tab);
       }
     }
   } catch (error) {

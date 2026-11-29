@@ -32,6 +32,8 @@ input, select, textarea { width: 100%; min-width: 0; background: #fff; padding: 
 input[type=checkbox] { width: auto; accent-color: var(--accent); }
 textarea { resize: vertical; }
 label { display: grid; gap: .38rem; font-size: .88rem; font-weight: 600; }
+.required-mark, .field-error { color: #8c2f23; }
+[aria-invalid="true"] { border-color: #a73d30; background: #fff8f6; }
 fieldset { padding: 0; border: 0; margin: 0; min-width: 0; }
 small, .muted { color: var(--muted); line-height: 1.45; }
 p { line-height: 1.48; }
@@ -47,6 +49,8 @@ p { line-height: 1.48; }
 .check { display: inline-flex; align-items: center; gap: .35rem; padding: .35rem 0; }
 .notice, .error { border-radius: 8px; padding: .75rem 1rem; margin-block: .6rem; overflow-wrap: anywhere; }
 .notice { background: #e7f3ef; color: #194f45; }
+.register-notice { position: sticky; top: .75rem; z-index: 1; }
+.register-notice:empty { margin: 0; padding: 0; }
 .confirmation {
   max-width: min(30rem, calc(100% - 2rem));
   padding: 1.25rem;
@@ -80,11 +84,24 @@ p { line-height: 1.48; }
 .content { padding: clamp(1.1rem, 4vw, 3rem); width: min(100%, 1450px); margin-inline: auto; }
 .page-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.55rem; }
 .filters { display: grid; grid-template-columns: minmax(150px, 1.5fr) repeat(3, minmax(0, 1fr)) auto; align-items: end; gap: .85rem; padding: 1rem; margin-bottom: 1rem; }
+.active-filters { grid-template-columns: minmax(150px, 1.5fr) repeat(3, minmax(0, 1fr)); }
+.review-filter { grid-column: 1 / -2; align-self: center; justify-self: start; }
+.active-filters button { justify-self: end; }
+.risk-group-section { min-width: 0; }
 .risk-group-section > h2 { margin: 0 0 .55rem; overflow-wrap: anywhere; }
 .empty { padding: 2rem; }
 .empty p { margin-top: .5rem; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.active-risk-table { min-width: 900px; table-layout: fixed; }
+.active-risk-table tbody { overflow-wrap: anywhere; }
+.risk-title-column { width: 23%; }
+.risk-assignee-column { width: 15%; }
+.risk-likelihood-column { width: 12%; }
+.risk-impact-column { width: 9%; }
+.risk-priority-column { width: 12%; }
+.risk-assessed-column { width: 11%; }
+.risk-review-column { width: 18%; }
 thead { background: #eef3f4; white-space: nowrap; }
 th, td { padding: .9rem .8rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
 tbody tr:last-child > * { border-bottom: none; }
@@ -96,12 +113,18 @@ td small, th small, .badge + small, .account-row small { display: block; margin-
 .badge.low { background: #d9f0e6; color: #175843; }
 .badge.medium { background: #fff1ca; color: #6f4906; }
 .badge.high { background: #fbe3df; color: #8a3129; }
+.badge.review-required { display: table; margin-top: .3rem; background: #fbe3df; color: #8a3129; white-space: normal; }
 .overdue { color: #903427; font-weight: 600; }
 .back { margin-bottom: .75rem; padding-left: 0; color: var(--accent-dark); }
 .risk-panel { padding: clamp(1rem, 3vw, 1.65rem); overflow-wrap: anywhere; }
 .card-id { font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
 .section-label { font-size: .83rem; font-weight: 650; color: var(--accent-dark); margin-bottom: .3rem; }
 .proposal-heading { display: flex; gap: .85rem; justify-content: space-between; align-items: flex-start; }
+.proposal-heading .card-status { background: #dceee9; color: #164b41; font-size: .875rem; white-space: normal; }
+.context-link { justify-self: start; font-weight: 700; }
+.card-tabs { display: flex; flex-wrap: wrap; gap: .25rem .75rem; border-bottom: 1px solid #ccd9d8; }
+.card-tabs a { padding: .6rem .5rem; text-decoration: none; border-bottom: 3px solid transparent; }
+.card-tabs a[aria-current="page"] { border-bottom-color: currentColor; font-weight: 700; }
 .details { display: grid; gap: .85rem; }
 .details dt { font-size: .8rem; font-weight: 600; color: var(--muted); margin-bottom: .25rem; }
 .details dd, .timeline p { white-space: pre-wrap; }
@@ -127,6 +150,8 @@ td small, th small, .badge + small, .account-row small { display: block; margin-
 
 @media (max-width: 660px) {
   .filters, .form-grid { grid-template-columns: 1fr; }
+  .review-filter { grid-column: auto; }
+  .active-filters button { justify-self: stretch; }
   .nav-link { padding: .45rem .58rem; }
   .content { padding: 1rem; }
 }

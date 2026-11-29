@@ -19,6 +19,11 @@ export type CompletionFields = Required<Schemas["RiskCompletionFields"]>;
 export type Fields = Schemas["ProposalFields"];
 export type Identity = Schemas["DraftActionResult"];
 export type Proposal = Schemas["Proposal"];
+export type ProposalDetails = Schemas["RiskProposalDetails"];
+export type ProposalOccurrenceSet = Schemas["RiskProposalOccurrenceSet"];
+export type ProposalSubmission = Body<"submitRiskProposal">;
+type SubmissionResult = Schemas["RiskProposalSubmissionResult"];
+type ProposalAddress = Pick<Identity, "riskId" | "versionId">;
 export type Priority = Schemas["Priority"];
 export type Assignee = Schemas["Assignee"];
 export type PublishedRiskUpdate = Body<"updatePublishedRisk">;
@@ -37,6 +42,7 @@ export class ApiError extends Error {
     public status: number,
     public code: string,
     message: string,
+    public fieldErrors: NonNullable<Schemas["Error"]["fieldErrors"]> = {},
   ) {
     super(message);
   }
@@ -71,7 +77,7 @@ export function createApi(onSessionEnded: () => void, transport: (path: string, 
       if (response.status === 401 && path !== "/me" && !(path === "/session" && method === "POST")) {
         onSessionEnded();
       }
-      throw new ApiError(response.status, error.code ?? "", error.message ?? "Сервер не смог выполнить запрос.");
+      throw new ApiError(response.status, error.code ?? "", error.message ?? "Сервер не смог выполнить запрос.", error.fieldErrors);
     }
     return response.status === 204 ? undefined as T : response.json();
   }
@@ -80,6 +86,9 @@ export function createApi(onSessionEnded: () => void, transport: (path: string, 
   const occurrencesPath = (id: string) => `${riskPath(id)}/occurrences`;
   const occurrencePath = (id: string, occurrenceId: string) =>
     `${occurrencesPath(id)}/${encodeURIComponent(occurrenceId)}`;
+  const proposalPath = ({ riskId, versionId }: ProposalAddress) =>
+    `${riskPath(riskId)}/proposals/${encodeURIComponent(versionId)}`;
+  const proposalOccurrences = (proposal: ProposalAddress) => `${proposalPath(proposal)}/occurrences`;
   return {
     profile: (signal?: AbortSignal) => request<Account>("/me", "GET", undefined, signal),
     signIn: (login: string, password: string) => request<Account>("/session", "POST", { login, password } satisfies Body<"createSession">),
@@ -118,11 +127,27 @@ export function createApi(onSessionEnded: () => void, transport: (path: string, 
     deleteOccurrence: (id: string, occurrence: RiskOccurrence) =>
       request<void>(`${occurrencePath(id, occurrence.id)}?expectedRevision=${occurrence.revision}`, "DELETE"),
     draft: (id: string) => request<Proposal>(`${riskPath(id)}/draft`),
+    proposal: (address: ProposalAddress) => request<ProposalDetails>(proposalPath(address)),
+    proposalOccurrences: (address: ProposalAddress) => request<ProposalOccurrenceSet>(proposalOccurrences(address)),
+    createProposalOccurrence: (address: ProposalAddress, fields: RiskOccurrenceContent) =>
+      request<Schemas["RiskProposalOccurrenceWriteResult"]>(proposalOccurrences(address), "POST", fields),
+    updateProposalOccurrence: (address: ProposalAddress, occurrence: RiskOccurrence, fields: RiskOccurrenceContent) =>
+      request<Schemas["RiskProposalOccurrenceWriteResult"]>(
+        `${proposalOccurrences(address)}/${encodeURIComponent(occurrence.id)}`, "PATCH",
+        { ...fields, expectedRevision: occurrence.revision } satisfies Body<"updateRiskProposalOccurrence">),
+    deleteProposalOccurrence: (address: ProposalAddress, occurrence: RiskOccurrence) =>
+      request<Schemas["RiskProposalOccurrenceSetVersion"]>(
+        `${proposalOccurrences(address)}/${encodeURIComponent(occurrence.id)}?expectedRevision=${occurrence.revision}`, "DELETE"),
+    submitProposal: (address: ProposalAddress, body: ProposalSubmission) =>
+      request<SubmissionResult>(`${proposalPath(address)}/submissions`, "POST", body),
+    submission: (address: ProposalAddress, operationId: string) =>
+      request<SubmissionResult>(`${proposalPath(address)}/submissions/${encodeURIComponent(operationId)}`),
     createRisk: () => request<Proposal>("/risks", "POST", {}),
     openCompletion: (id: string, input: Body<"openRiskDraft">) =>
       request<Proposal>(`${riskPath(id)}/draft`, "POST", input),
-    saveDraft: ({ riskId, versionId, revision }: Proposal, fields: Fields | CompletionFields) =>
-      request<Proposal>(`${riskPath(riskId)}/draft`, "PATCH", { versionId, expectedRevision: revision, fields } satisfies Body<"saveRiskDraft">),
+    saveDraft: ({ riskId, versionId, revision }: Identity, fields: Fields | CompletionFields, responseDraft?: string | null) =>
+      request<Proposal>(`${riskPath(riskId)}/draft`, "PATCH",
+        { versionId, expectedRevision: revision, fields, responseDraft } satisfies Body<"saveRiskDraft">),
     act: (id: string, { versionId, revision }: Version, action: DraftAction, comment?: string) =>
       request<Identity>(`${riskPath(id)}/draft/${action}`, "POST", { versionId, expectedRevision: revision, comment } satisfies Body<"actOnRiskDraft">),
     confirm: (id: string, expectedPublishedVersionId: string) =>

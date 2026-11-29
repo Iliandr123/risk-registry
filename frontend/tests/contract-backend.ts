@@ -61,6 +61,7 @@ export type Exchange = {
   status: number;
   reply?: unknown;
   setCookies?: string[];
+  disconnect?: boolean;
 };
 
 const methods = ["get", "post", "patch", "delete"] as const;
@@ -133,6 +134,10 @@ export async function contractBackend() {
       assert.notEqual(index, -1, `Unexpected API request ${request.method} ${url.pathname}`);
       const [exchange] = pending.splice(index, 1);
       await verify(request, exchange, url);
+      if (exchange.disconnect) {
+        response.destroy();
+        return;
+      }
       response.statusCode = exchange.status;
       response.setHeader("Cache-Control", "no-store");
       if (exchange.setCookies) response.setHeader("Set-Cookie", exchange.setCookies);

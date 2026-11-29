@@ -33,13 +33,20 @@ class RiskStore {
         SUBMIT, RETURN, APPROVE, WITHDRAW, UNBLOCK, CONFIRM_ASSESSMENT, ASSIGNMENT_CHANGED, ASSIGNMENT_MIGRATED,
         GROUP_CHANGED, FIELDS_UPDATED, EDIT_CLOSED_BY_MIGRATION;
 
+        boolean isProposalAction() {
+            return switch (this) {
+                case SUBMIT, RETURN, APPROVE, WITHDRAW, UNBLOCK, EDIT_CLOSED_BY_MIGRATION -> true;
+                default -> false;
+            };
+        }
+
         boolean isAssignment() {
             return this == ASSIGNMENT_CHANGED || this == ASSIGNMENT_MIGRATED;
         }
     }
 
     record Risk(UUID id, UUID publishedVersionId, LocalDate assessmentDate, LocalDate manualReviewDate,
-                UUID assigneeId, long assignmentRevision, UUID groupId, long groupRevision) {
+                UUID assigneeId, long assignmentRevision, UUID groupId, long groupRevision, long occurrenceSetRevision) {
         boolean published() {
             return publishedVersionId != null;
         }
@@ -48,7 +55,9 @@ class RiskStore {
     record PublishedRow(RiskVersion version, LocalDate assessmentDate, LocalDate manualReviewDate, boolean hasOpenDraft,
                         Participant assignee, RiskGroup group) {}
 
-    record Event(UUID versionId, UUID actorId, EventAction action, OffsetDateTime occurredAt, String comment,
+    record ReviewRow(RiskVersion version, boolean published, RiskGroup group) {}
+
+    record Event(long id, UUID versionId, UUID actorId, EventAction action, OffsetDateTime occurredAt, String comment,
                  UUID previousAssigneeId, UUID newAssigneeId, boolean firstPublicationWithGroupHistory,
                  String initialGroupName, String previousGroupName, String newGroupName, UUID previousVersionId,
                  LocalDate previousManualReviewDate, LocalDate newManualReviewDate) {}
@@ -66,7 +75,7 @@ class RiskStore {
     Optional<Risk> risk(UUID id, boolean lock) {
         String select = """
                 SELECT id, published_version_id, assessment_date, manual_review_date,
-                       assignee_id, assignment_revision, group_id, group_revision
+                       assignee_id, assignment_revision, group_id, group_revision, occurrence_set_revision
                 FROM risks WHERE id = ?
                 """;
         return jdbc.sql(lock ? select + " FOR UPDATE" : select).param(id).query((row, index) ->
@@ -74,7 +83,14 @@ class RiskStore {
                         row.getObject("assessment_date", LocalDate.class),
                         row.getObject("manual_review_date", LocalDate.class),
                         uuid(row, "assignee_id"), row.getLong("assignment_revision"),
-                        uuid(row, "group_id"), row.getLong("group_revision"))).optional();
+                        uuid(row, "group_id"), row.getLong("group_revision"), row.getLong("occurrence_set_revision"))).optional();
+    }
+
+    long incrementOccurrenceSetRevision(UUID riskId) {
+        return jdbc.sql("""
+                UPDATE risks SET occurrence_set_revision = occurrence_set_revision + 1
+                WHERE id = ? RETURNING occurrence_set_revision
+                """).param(riskId).query(Long.class).single();
     }
 
     RiskVersion insertDraft(UUID riskId, UUID authorId, DraftFields fields, UUID proposedGroupId) {
@@ -101,12 +117,21 @@ class RiskStore {
     }
 
     List<RiskVersion> proposals(UUID authorId) {
-        if (authorId == null) {
-            return jdbc.sql(VERSIONS + "WHERE v.status = 'IN_REVIEW' ORDER BY v.risk_id")
-                    .query(RiskStore::version).list();
-        }
         return jdbc.sql(VERSIONS + "WHERE v.author_id = ? AND v.status <> 'APPROVED' ORDER BY v.risk_id, v.id")
                 .param(authorId).query(RiskStore::version).list();
+    }
+
+    List<ReviewRow> reviewQueue() {
+        return jdbc.sql("""
+                SELECT v.*, true AS submitted, r.published_version_id IS NOT NULL AS published,
+                       g.id AS group_id, g.name AS group_name
+                FROM risk_versions v JOIN risks r ON r.id = v.risk_id
+                LEFT JOIN risk_groups g ON g.id = CASE WHEN r.published_version_id IS NULL
+                                                       THEN v.proposed_group_id ELSE r.group_id END
+                WHERE v.status = 'IN_REVIEW'
+                ORDER BY v.risk_id
+                """).query((row, index) -> new ReviewRow(version(row, index), row.getBoolean("published"), group(row)))
+                .list();
     }
 
     List<PublishedRow> published(boolean archive, UUID groupId, boolean ungrouped) {
@@ -128,12 +153,15 @@ class RiskStore {
                     UUID assigneeId = uuid(row, "assignee_id");
                     Participant assignee = assigneeId == null ? null : new Participant(
                             assigneeId, row.getString("assignee_name"), row.getBoolean("assignee_active"));
-                    UUID currentGroupId = uuid(row, "group_id");
-                    RiskGroup group = currentGroupId == null ? null : new RiskGroup(currentGroupId, row.getString("group_name"));
                     return new PublishedRow(version(row, index), row.getObject("assessment_date", LocalDate.class),
                             row.getObject("manual_review_date", LocalDate.class),
-                            row.getBoolean("has_open_draft"), assignee, group);
+                            row.getBoolean("has_open_draft"), assignee, group(row));
                 }).list();
+    }
+
+    private static RiskGroup group(ResultSet row) throws SQLException {
+        UUID groupId = uuid(row, "group_id");
+        return groupId == null ? null : new RiskGroup(groupId, row.getString("group_name"));
     }
 
     UUID firstApprovedAuthor(UUID riskId) {
@@ -154,12 +182,16 @@ class RiskStore {
     }
 
     RiskVersion transition(RiskVersion version, Status status, DraftFields fields) {
+        return transition(version, status, fields, version.proposedGroupId());
+    }
+
+    RiskVersion transition(RiskVersion version, Status status, DraftFields fields, UUID proposedGroupId) {
         bindFields(jdbc.sql("UPDATE risk_versions SET (" + FIELD_COLUMNS + ") = (" + FIELD_VALUES
-                        + "), status = :status, revision = revision + 1 WHERE id = :id"), fields)
-                .param("status", status.name()).param("id", version.id()).update();
+                        + "), status = :status, proposed_group_id = :groupId, revision = revision + 1 WHERE id = :id"), fields)
+                .param("status", status.name()).param("groupId", proposedGroupId).param("id", version.id()).update();
         return new RiskVersion(version.riskId(), version.id(), version.authorId(), version.revision() + 1,
                 status, fields, version.historicalOwnerId(), version.submitted() || status == Status.IN_REVIEW,
-                version.proposedGroupId());
+                proposedGroupId);
     }
 
     void publish(UUID riskId, UUID versionId, LocalDate assessmentDate, LocalDate manualReviewDate) {
@@ -203,11 +235,12 @@ class RiskStore {
                 .param(initialGroupName).update();
     }
 
-    void append(UUID riskId, UUID versionId, UUID actorId, EventAction action, OffsetDateTime time, String comment) {
-        jdbc.sql("""
+    long append(UUID riskId, UUID versionId, UUID actorId, EventAction action, OffsetDateTime time, String comment) {
+        return jdbc.sql("""
                 INSERT INTO risk_events (risk_id, version_id, actor_id, action, occurred_at, comment)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """).param(riskId).param(versionId).param(actorId).param(action.name()).param(time).param(comment).update();
+                VALUES (?, ?, ?, ?, ?, ?) RETURNING id
+                """).param(riskId).param(versionId).param(actorId).param(action.name()).param(time).param(comment)
+                .query(Long.class).single();
     }
 
     void changeAssignment(Risk risk, UUID assigneeId, UUID actorId, OffsetDateTime time) {
@@ -234,7 +267,7 @@ class RiskStore {
 
     List<Event> events(UUID riskId) {
         return jdbc.sql("SELECT * FROM risk_events WHERE risk_id = ? ORDER BY id")
-                .param(riskId).query((row, index) -> new Event(uuid(row, "version_id"), uuid(row, "actor_id"),
+                .param(riskId).query((row, index) -> new Event(row.getLong("id"), uuid(row, "version_id"), uuid(row, "actor_id"),
                         EventAction.valueOf(row.getString("action")), row.getObject("occurred_at", OffsetDateTime.class),
                         row.getString("comment"), uuid(row, "previous_assignee_id"), uuid(row, "new_assignee_id"),
                         row.getBoolean("first_publication_with_group_history"), row.getString("initial_group_name"),

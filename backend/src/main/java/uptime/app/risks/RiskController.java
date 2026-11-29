@@ -32,6 +32,8 @@ import uptime.app.risks.RiskStore.EventAction;
 @RequestMapping("/api/risks")
 class RiskController {
     private static final String MEMBER = RiskAccess.MEMBER_ATTRIBUTE;
+    private static final String PROPOSAL = "/{id}/proposals/{versionId}";
+    private static final String PROPOSAL_OCCURRENCES = PROPOSAL + "/occurrences";
     private final RiskService risks;
 
     RiskController(RiskService risks) {
@@ -44,7 +46,8 @@ class RiskController {
                     @RequestParam(name = "q", required = false) String query,
                     @RequestParam(name = "assignee", required = false) String assignee,
                     @RequestParam(name = "category", required = false) String category,
-                    @RequestParam(name = "group", required = false) String group) {
+                    @RequestParam(name = "group", required = false) String group,
+                    @RequestParam(name = "reviewRequired", required = false) String reviewRequired) {
         try {
             boolean needsAssignment = "needs-assignment".equals(assignee);
             boolean ungrouped = "ungrouped".equals(group);
@@ -52,9 +55,12 @@ class RiskController {
             if (needsAssignment && !selectedView.equals("active")) {
                 throw ApiProblem.invalidRequest();
             }
+            if (reviewRequired != null && (!"true".equals(reviewRequired) || !selectedView.equals("active"))) {
+                throw ApiProblem.invalidRequest();
+            }
             return risks.list(member, selectedView, query, assignee == null || needsAssignment ? null : uuid(assignee),
                     needsAssignment, category == null ? null : Category.valueOf(category),
-                    group == null || ungrouped ? null : uuid(group), ungrouped);
+                    group == null || ungrouped ? null : uuid(group), ungrouped, reviewRequired != null);
         } catch (IllegalArgumentException exception) {
             throw ApiProblem.invalidRequest();
         }
@@ -113,16 +119,7 @@ class RiskController {
     void deleteOccurrence(@RequestAttribute(MEMBER) Member member, @PathVariable("id") String id,
                           @PathVariable("occurrenceId") String occurrenceId,
                           @RequestParam(name = "expectedRevision", required = false) String expectedRevision) {
-        long revision;
-        try {
-            revision = Long.parseLong(expectedRevision);
-        } catch (NumberFormatException exception) {
-            throw ApiProblem.invalidRequest();
-        }
-        if (revision < 1) {
-            throw ApiProblem.invalidRequest();
-        }
-        risks.deleteOccurrence(member, pathId(id), pathId(occurrenceId), revision);
+        risks.deleteOccurrence(member, pathId(id), pathId(occurrenceId), queryRevision(expectedRevision));
     }
 
     @PatchMapping("/{id}/assignment")
@@ -163,9 +160,69 @@ class RiskController {
     @PatchMapping("/{id}/draft")
     Proposal save(@RequestAttribute(MEMBER) Member member, @PathVariable("id") String id,
                   @RequestBody JsonNode body) {
-        requireObject(body, Set.of("versionId", "expectedRevision", "fields"));
+        requireObject(body, Set.of("versionId", "expectedRevision", "fields", "responseDraft"));
         return risks.save(member, pathId(id), requestId(body, "versionId"),
-                revision(body, "expectedRevision"), body.get("fields"));
+                revision(body, "expectedRevision"), body.get("fields"), body.get("responseDraft"));
+    }
+
+    @GetMapping(PROPOSAL)
+    RiskProposalReview.Details proposal(@RequestAttribute(MEMBER) Member member, @PathVariable("id") String id,
+                                        @PathVariable("versionId") String versionId) {
+        return risks.proposalDetails(member, pathId(id), pathId(versionId));
+    }
+
+    @PostMapping(PROPOSAL + "/submissions")
+    RiskProposalReview.Submission submit(@RequestAttribute(MEMBER) Member member, @PathVariable("id") String id,
+                                          @PathVariable("versionId") String versionId, @RequestBody JsonNode body) {
+        requireObject(body, Set.of("operationId", "expectedRevision", "expectedOccurrenceSetRevision", "fields",
+                "responseDraft"));
+        if (!body.has("fields") || !body.get("fields").isObject()) {
+            throw ApiProblem.invalidRequest();
+        }
+        Long setRevision = body.has("expectedOccurrenceSetRevision")
+                ? revision(body, "expectedOccurrenceSetRevision") : null;
+        return risks.submit(member, pathId(id), pathId(versionId), requestId(body, "operationId"),
+                revision(body, "expectedRevision"), setRevision, body);
+    }
+
+    @GetMapping(PROPOSAL + "/submissions/{operationId}")
+    RiskProposalReview.Submission submission(@RequestAttribute(MEMBER) Member member, @PathVariable("id") String id,
+                                              @PathVariable("versionId") String versionId,
+                                              @PathVariable("operationId") String operationId) {
+        return risks.submission(member, pathId(id), pathId(versionId), pathId(operationId));
+    }
+
+    @GetMapping(PROPOSAL_OCCURRENCES)
+    RiskProposalReview.OccurrenceSet proposalOccurrences(@RequestAttribute(MEMBER) Member member,
+                                                        @PathVariable("id") String id,
+                                                        @PathVariable("versionId") String versionId) {
+        return risks.proposalOccurrences(member, pathId(id), pathId(versionId));
+    }
+
+    @PostMapping(PROPOSAL_OCCURRENCES)
+    @ResponseStatus(HttpStatus.CREATED)
+    RiskProposalReview.OccurrenceWrite createProposalOccurrence(@RequestAttribute(MEMBER) Member member,
+            @PathVariable("id") String id, @PathVariable("versionId") String versionId, @RequestBody JsonNode body) {
+        requireObject(body, Set.of("text", "url"));
+        return risks.createProposalOccurrence(member, pathId(id), pathId(versionId), Content.from(body));
+    }
+
+    @PatchMapping(PROPOSAL_OCCURRENCES + "/{occurrenceId}")
+    RiskProposalReview.OccurrenceWrite updateProposalOccurrence(@RequestAttribute(MEMBER) Member member,
+            @PathVariable("id") String id, @PathVariable("versionId") String versionId,
+            @PathVariable("occurrenceId") String occurrenceId, @RequestBody JsonNode body) {
+        requireObject(body, Set.of("text", "url", "expectedRevision"));
+        return risks.updateProposalOccurrence(member, pathId(id), pathId(versionId), pathId(occurrenceId),
+                revision(body, "expectedRevision"), Content.from(body));
+    }
+
+    @DeleteMapping(PROPOSAL_OCCURRENCES + "/{occurrenceId}")
+    RiskProposalReview.OccurrenceSetVersion deleteProposalOccurrence(@RequestAttribute(MEMBER) Member member,
+            @PathVariable("id") String id, @PathVariable("versionId") String versionId,
+            @PathVariable("occurrenceId") String occurrenceId,
+            @RequestParam(name = "expectedRevision", required = false) String expectedRevision) {
+        return risks.deleteProposalOccurrence(member, pathId(id), pathId(versionId), pathId(occurrenceId),
+                queryRevision(expectedRevision));
     }
 
     @PostMapping("/{id}/draft/{action}")
@@ -222,6 +279,18 @@ class RiskController {
         if (!body.isObject() || !allowed.containsAll(body.propertyNames())) {
             throw ApiProblem.invalidRequest();
         }
+    }
+
+    private static long queryRevision(String value) {
+        try {
+            long revision = Long.parseLong(value);
+            if (revision >= 1) {
+                return revision;
+            }
+        } catch (NumberFormatException exception) {
+            throw ApiProblem.invalidRequest();
+        }
+        throw ApiProblem.invalidRequest();
     }
 
     private static long revision(JsonNode body, String field) {

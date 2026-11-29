@@ -34,6 +34,8 @@ final class RiskResponses {
     record Proposal(UUID riskId, UUID versionId, long revision, Status status, ProposalKind kind,
                     Participant author, ProposalFields fields) {}
 
+    record ReviewQueueItem(@JsonUnwrapped Proposal proposal, RiskGroup group) {}
+
     record Listing<T>(String view, List<T> items) {}
 
     record Priority(int score, Category category, boolean criticalImpact) {

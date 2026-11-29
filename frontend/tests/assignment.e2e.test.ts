@@ -231,7 +231,7 @@ test("API опубликованного риска: назначение, ис�
     assert.equal(archived.assignmentRevision, assigned.assignmentRevision);
     const lastAssignment = archivedHistory.events[archiveEvent - 1];
     assert.equal(lastAssignment.action, "ASSIGNMENT_CHANGED");
-    assert.equal(lastAssignment.versionId, edit.versionId);
+    assert.equal(lastAssignment.versionId, updated.snapshot.versionId);
     assert.deepEqual(lastAssignment.newAssignee, reviewer.member);
   } else {
     await error(racing, 409, "RISK_CONFLICT");
@@ -424,6 +424,12 @@ test("API ручной даты пересмотра: сроки, история
     const list = await read<Listing>(await teammate.send(`/risks?view=${view}&q=${suffix}`), 200);
     verifyResponse("listRisks", 200, list);
     assert.deepEqual(list.items.find((item) => item.riskId === draft.riskId)?.assessment, expected);
+    if (view === "active") {
+      const filtered = await read<Listing>(await teammate.send(`/risks?q=${suffix}&reviewRequired=true`), 200);
+      verifyResponse("listRisks", 200, filtered);
+      assert.deepEqual(filtered.items.map((item) => item.riskId), expected.reviewRequired ? [draft.riskId] : []);
+      if (expected.reviewRequired) assert.deepEqual(filtered.items[0].assessment, expected);
+    }
   }
 
   await error(await patch(reviewer, draft.versionId, {}, dates(null, null)), 404, "NOT_FOUND");
@@ -432,6 +438,11 @@ test("API ручной даты пересмотра: сроки, история
   assert.equal((await reviewer.send(`${path}/draft/approve`, "POST", revision(submitted))).status, 200);
   const initial = await published(await reviewer.send(path), "getRisk");
   assert.equal(initial.assessment.manualReviewDate, null);
+  await assertAssessment(initial.assessment);
+  for (const query of ["reviewRequired=false", "view=archive&reviewRequired=true", "view=mine&reviewRequired=true",
+    "view=review&reviewRequired=true"]) {
+    await error(await reviewer.send(`/risks?${query}`), 400, "INVALID_REQUEST", "listRisks");
+  }
   const today = initial.assessment.date;
   const nextYear = new Date(`${today}T00:00:00Z`);
   nextYear.setUTCDate(nextYear.getUTCDate() + 370);

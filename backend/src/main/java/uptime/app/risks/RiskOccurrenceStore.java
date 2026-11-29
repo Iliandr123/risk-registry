@@ -35,6 +35,11 @@ class RiskOccurrenceStore {
         return query.param(limit).query(RiskOccurrenceStore::map).list();
     }
 
+    List<RiskOccurrence> all(UUID riskId) {
+        return jdbc.sql(SELECT + "ORDER BY o.created_at DESC, o.id DESC")
+                .param(riskId).query(RiskOccurrenceStore::map).list();
+    }
+
     Optional<RiskOccurrence> find(UUID riskId, UUID id) {
         return jdbc.sql(SELECT + "AND o.id = ?").param(riskId).param(id).query(RiskOccurrenceStore::map).optional();
     }

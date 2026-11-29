@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
 import type { components, operations } from "../src/app/api.generated";
 import { verifyResponse } from "./contract-backend.ts";
 
@@ -51,10 +54,10 @@ async function signIn(login: string, password: string, newPassword?: string) {
     cookie = cookieFrom(changed, "__Host-risk_session");
     csrf = await loadCsrf(await send("/csrf"));
   }
-  return { member: { id, displayName }, isAdmin, isReviewer, send };
+  return { member: { id, displayName }, isAdmin, isReviewer, send, sessionCookie: cookie };
 }
 
-test("API случаев проявления риска: хранение, пагинация, права и ревизии", { timeout: 60_000 }, async () => {
+test("API случаев проявления риска: хранение, пагинация, права и ревизии", { timeout: 90_000 }, async (t) => {
   const login = process.env.PILOT_ADMIN_LOGIN;
   const password = process.env.PILOT_NEW_ADMIN_PASSWORD ?? process.env.PILOT_ADMIN_PASSWORD;
   assert.ok(login && password, "Настройте PILOT_ADMIN_LOGIN и пароль тестового администратора.");
@@ -260,4 +263,273 @@ test("API случаев проявления риска: хранение, па
     riskState: "MATERIALIZED", closureReason: "Последствия подтверждены",
   }));
   assert.equal((await getPublished(otherPath)).snapshot.riskState, "MATERIALIZED");
+  await t.test("Предложение API: приватные случаи, атомарная отправка, снимки и права",
+    (scenario) => checkProposalReview(scenario, { admin, author, reviewer, teammate }));
 });
+
+type Session = Awaited<ReturnType<typeof signIn>>;
+
+async function checkProposalReview(t: TestContext, { admin, author, reviewer, teammate }: {
+  admin: Session; author: Session; reviewer: Session; teammate: Session;
+}) {
+  const suffix = randomUUID().slice(0, 8);
+  const fields = {
+    title: `Очередь ${suffix}`, cause: "Ручная обработка", possibleEvent: "Очередь растёт",
+    productConsequences: "Заявки обрабатываются позже", likelihood: 4, impact: 5,
+  };
+  const group = await read<Schemas["RiskGroup"]>(await admin.send("/admin/risk-groups", "POST", {
+    name: `Заявки ${suffix}`,
+  }), 201, "createRiskGroup");
+  const draft = await read<Proposal>(await author.send("/risks", "POST", fields), 201, "createRisk");
+  const path = `/risks/${draft.riskId}`;
+  const proposal = `${path}/proposals/${draft.versionId}`;
+  const submissions = `${proposal}/submissions`;
+  const occurrences = `${proposal}/occurrences`;
+  const publicOccurrences = `${path}/occurrences`;
+  const details = async (actor = author, url = proposal) =>
+    read<Schemas["RiskProposalDetails"]>(await actor.send(url), 200, "getRiskProposal");
+  const list = async () => read<Schemas["RiskProposalOccurrenceSet"]>(
+    await author.send(occurrences), 200, "listRiskProposalOccurrences");
+  const create = async (content: Content) => read<Schemas["RiskProposalOccurrenceWriteResult"]>(
+    await author.send(occurrences, "POST", content), 201, "createRiskProposalOccurrence");
+  const action = async (actor: typeof author, name: string, expectedRevision: number, comment?: string,
+                        versionId = draft.versionId) => read<Schemas["DraftActionResult"]>(
+    await actor.send(`${path}/draft/${name}`, "POST", { versionId, expectedRevision, comment }), 200, "actOnRiskDraft");
+  const save = async (expectedRevision: number, changes: Schemas["DraftFields"], responseDraft?: string | null) =>
+    read<Proposal>(await author.send(`${path}/draft`, "PATCH", {
+      versionId: draft.versionId, expectedRevision, fields: changes, responseDraft,
+    }), 200, "saveRiskDraft");
+  async function error(response: Response, status: number, code: string, operation: keyof operations) {
+    assert.equal((await read<{ code: string }>(response, status, operation)).code, code);
+  }
+
+  const initial = await details();
+  assert.equal(initial.editableFields?.title, fields.title);
+  assert.equal(initial.latestSubmission, null);
+  assert.equal(initial.comparison, null);
+  assert.equal("responseDraft" in initial, false);
+  for (const actor of [reviewer, teammate, admin]) {
+    await error(await actor.send(proposal), 404, "NOT_FOUND", "getRiskProposal");
+    await error(await actor.send(occurrences), 404, "NOT_FOUND", "listRiskProposalOccurrences");
+    await error(await actor.send(occurrences, "POST", { text: "Чужая запись" }),
+      404, "NOT_FOUND", "createRiskProposalOccurrence");
+  }
+  await error(await author.send(`${path}/proposals/${randomUUID()}`), 404, "NOT_FOUND", "getRiskProposal");
+  await error(await author.send(publicOccurrences), 404, "NOT_FOUND", "listRiskOccurrences");
+  await error(await author.send(publicOccurrences, "POST", { text: "Случай" }), 404, "NOT_FOUND", "createRiskOccurrence");
+  await error(await author.send(occurrences, "POST", { url: "https:/bad" }),
+    400, "INVALID_REQUEST", "createRiskProposalOccurrence");
+  await error(await author.send(`${path}/draft`, "PATCH", {
+    versionId: draft.versionId, expectedRevision: draft.revision, fields: {}, responseDraft: "Рано",
+  }), 400, "INVALID_REQUEST", "saveRiskDraft");
+
+  const originalSet = await list();
+  const removed = await create({ text: "Устаревший случай" });
+  const changed = await create({ text: "Первая формулировка", url: "https://example.test/first" });
+  assert.equal(changed.occurrenceSetRevision, originalSet.occurrenceSetRevision + 2);
+  assert.deepEqual(changed.occurrence.author, author.member);
+  assert.equal(changed.occurrence.revision, 1);
+  const firstRequest = { operationId: randomUUID(), expectedRevision: draft.revision,
+    expectedOccurrenceSetRevision: changed.occurrenceSetRevision, fields: {} };
+  const send = (request: Schemas["SubmitRiskProposalRequest"]) => author.send(submissions, "POST", request);
+  const submit = async (request: Schemas["SubmitRiskProposalRequest"]) =>
+    read<Schemas["RiskProposalSubmissionResult"]>(await send(request), 200, "submitRiskProposal");
+  const firstResults = await Promise.all([submit(firstRequest), submit(firstRequest)]);
+  assert.deepEqual(firstResults[0], firstResults[1]);
+  const first = firstResults[0];
+  assert.equal(first.revision, draft.revision + 1);
+  assert.equal((await details(reviewer)).events.length, 1);
+  const firstFields = (await details(reviewer)).latestSubmission?.fields;
+  assert.ok(firstFields && "title" in firstFields);
+  assert.equal(firstFields.title, fields.title);
+  const changePath = `${occurrences}/${changed.occurrence.id}`;
+  const deletePath = `${occurrences}/${removed.occurrence.id}?expectedRevision=1`;
+  await error(await author.send(occurrences), 409, "RISK_CONFLICT", "listRiskProposalOccurrences");
+  await error(await author.send(changePath, "PATCH", { expectedRevision: 1, text: "Поздняя правка" }),
+    409, "RISK_CONFLICT", "updateRiskProposalOccurrence");
+  await error(await author.send(deletePath, "DELETE"), 409, "RISK_CONFLICT", "deleteRiskProposalOccurrence");
+
+  const returned = await action(reviewer, "return", first.revision, "Уточните формулировку и случаи");
+  assert.equal((await details()).responseDraft, null);
+  const saved = await save(returned.revision, { title: "Сохранённый заголовок" }, "Черновик ответа");
+  assert.equal(saved.revision, returned.revision + 1);
+  const authorDraft = await details();
+  assert.equal(authorDraft.editableFields?.title, "Сохранённый заголовок");
+  assert.equal(authorDraft.responseDraft, "Черновик ответа");
+  const reviewerCopy = await details(reviewer);
+  assert.equal(reviewerCopy.status, "RETURNED");
+  assert.equal("editableFields" in reviewerCopy, false);
+  assert.equal("responseDraft" in reviewerCopy, false);
+  assert.deepEqual(reviewerCopy.latestSubmission?.fields, firstFields);
+  assert.deepEqual(reviewerCopy.latestSubmission?.occurrences, [changed.occurrence, removed.occurrence]);
+  const oldReader = await read<Proposal>(await reviewer.send(`${path}/draft`), 200, "getRiskDraft");
+  assert.equal(oldReader.fields.title, fields.title);
+
+  const updated = await read<Schemas["RiskProposalOccurrenceWriteResult"]>(
+    await author.send(changePath, "PATCH", { expectedRevision: 1, text: "Вторая формулировка" }),
+    200, "updateRiskProposalOccurrence");
+  assert.deepEqual(updated.occurrence, { ...changed.occurrence, revision: 2, text: "Вторая формулировка", url: null });
+  await error(await author.send(changePath, "PATCH", { expectedRevision: 1, text: "Устаревшая правка" }),
+    409, "OCCURRENCE_REVISION_CONFLICT", "updateRiskProposalOccurrence");
+  await error(await author.send(`${occurrences}/${changed.occurrence.id}?expectedRevision=1`, "DELETE"),
+    409, "OCCURRENCE_REVISION_CONFLICT", "deleteRiskProposalOccurrence");
+  const deleted = await read<Schemas["RiskProposalOccurrenceSetVersion"]>(
+    await author.send(deletePath, "DELETE"), 200, "deleteRiskProposalOccurrence");
+  assert.equal(deleted.occurrenceSetRevision, updated.occurrenceSetRevision + 1);
+  const added = await create({ url: "https://example.test/added" });
+  assert.deepEqual(await list(), {
+    occurrenceSetRevision: added.occurrenceSetRevision, items: [added.occurrence, updated.occurrence],
+  });
+  const secondRequest = { operationId: randomUUID(), expectedRevision: saved.revision,
+    expectedOccurrenceSetRevision: added.occurrenceSetRevision, fields: { title: "Итоговый заголовок", groupId: group.id } };
+  await error(await send({ ...secondRequest, expectedOccurrenceSetRevision: changed.occurrenceSetRevision }),
+    409, "OCCURRENCE_SET_REVISION_CONFLICT", "submitRiskProposal");
+  await error(await send({ ...secondRequest, expectedRevision: returned.revision }),
+    409, "PROPOSAL_REVISION_CONFLICT", "submitRiskProposal");
+  await error(await send({ ...secondRequest, fields: { title: null }, responseDraft: "Не сохранится" }),
+    400, "INVALID_REQUEST", "submitRiskProposal");
+  await error(await author.send(`${submissions}/${secondRequest.operationId}`),
+    404, "NOT_FOUND", "getRiskProposalSubmission");
+  assert.deepEqual(await details(), authorDraft);
+  assert.deepEqual(await details(reviewer), reviewerCopy);
+
+  const second = await submit({ ...secondRequest, operationId: randomUUID() });
+  const secondOp = { ...secondRequest, operationId: second.operationId };
+  assert.deepEqual(await submit({ ...secondOp, fields: { groupId: group.id, title: "Итоговый заголовок" } }), second);
+  await error(await send({ ...secondOp, fields: {} }), 409, "OPERATION_CONFLICT", "submitRiskProposal");
+  const review = await details(reviewer);
+  assert.deepEqual(review.events.map((event) => event.action), ["SUBMIT", "RETURN", "SUBMIT"]);
+  assert.deepEqual(review.events[2].reply, { returnEventId: review.events[1].id, text: "Черновик ответа" });
+  assert.deepEqual(review.comparison, {
+    previousEventId: review.events[0].id, currentEventId: review.events[2].id,
+    fields: [{ field: "title", before: fields.title, after: "Итоговый заголовок" },
+      { field: "group", before: null, after: group }],
+    addedOccurrences: [added.occurrence], changedOccurrences: [{ before: changed.occurrence, after: updated.occurrence }],
+    removedOccurrences: [removed.occurrence],
+  });
+  const returnedAgain = await action(reviewer, "return", second.revision, "Второе замечание");
+  assert.equal((await details()).responseDraft, null);
+  const savedAgain = await save(returnedAgain.revision, {}, "Этот текст будет очищен");
+  const finalRequest = { operationId: randomUUID(), expectedRevision: savedAgain.revision,
+    expectedOccurrenceSetRevision: added.occurrenceSetRevision, fields: {}, responseDraft: null };
+  const renamed = await read<Schemas["RiskGroup"]>(await admin.send(`/admin/risk-groups/${group.id}`, "PATCH", {
+    name: `Заявки после переименования ${suffix}`,
+  }), 200, "renameRiskGroup");
+  const final = await submit(finalRequest);
+  const finalDetails = await details(reviewer);
+  assert.equal(finalDetails.events.at(-1)?.reply, undefined);
+  assert.deepEqual(review.latestSubmission?.group, group);
+  assert.deepEqual(finalDetails.latestSubmission?.group, renamed);
+  assert.deepEqual(finalDetails.comparison, {
+    previousEventId: review.events[2].id, currentEventId: finalDetails.events.at(-1)?.id,
+    fields: [], addedOccurrences: [], changedOccurrences: [], removedOccurrences: [],
+  });
+
+  await action(reviewer, "approve", final.revision);
+  assert.equal((await details(reviewer)).status, "APPROVED");
+  assert.equal((await details()).kind, "FIRST");
+  await error(await teammate.send(proposal), 404, "NOT_FOUND", "getRiskProposal");
+  await error(await reviewer.send(`${submissions}/${final.operationId}`),
+    404, "NOT_FOUND", "getRiskProposalSubmission");
+  const confirmed = await read<Schemas["RiskProposalSubmissionResult"]>(
+    await author.send(`${submissions}/${final.operationId}`), 200, "getRiskProposalSubmission");
+  assert.deepEqual(confirmed, final);
+  assert.deepEqual(await submit(finalRequest), final);
+  await error(await author.send(occurrences, "POST", { text: "Позднее добавление" }),
+    409, "RISK_CONFLICT", "createRiskProposalOccurrence");
+  await error(await author.send(changePath, "PATCH", { expectedRevision: 2, text: "Поздняя правка" }),
+    409, "RISK_CONFLICT", "updateRiskProposalOccurrence");
+  await error(await author.send(`${changePath}?expectedRevision=2`, "DELETE"),
+    409, "RISK_CONFLICT", "deleteRiskProposalOccurrence");
+  assert.deepEqual((await read<Page>(await teammate.send(publicOccurrences), 200, "listRiskOccurrences")).items,
+    [added.occurrence, updated.occurrence]);
+  const history = await read<Schemas["RiskHistory"]>(await teammate.send(`${path}/history`), 200, "getRiskHistory");
+  assert.deepEqual(history.events.map((event) => event.action), ["APPROVE"]);
+  await read<Schemas["PublishedRisk"]>(await teammate.send(path), 200, "getRisk");
+
+  const closure = await read<Proposal>(await author.send(`${path}/draft`, "POST", {
+    expectedPublishedVersionId: draft.versionId, riskState: "REMOVED",
+  }), 201, "openRiskDraft");
+  const closurePath = `${path}/proposals/${closure.versionId}`;
+  const close = async (expectedRevision: number, changes: Schemas["RiskCompletionFields"]) =>
+    read<Schemas["RiskProposalSubmissionResult"]>(await author.send(`${closurePath}/submissions`, "POST", {
+      operationId: randomUUID(), expectedRevision, fields: changes,
+    }), 200, "submitRiskProposal");
+  const closeFirst = await close(closure.revision, { closureReason: "Приняты меры" });
+  assert.deepEqual((await details(reviewer, closurePath)).latestSubmission?.fields,
+    { riskState: "REMOVED", closureReason: "Приняты меры" });
+  const closeReturned = await action(reviewer, "return", closeFirst.revision, "Уточните исход", closure.versionId);
+  await close(closeReturned.revision, { riskState: "MATERIALIZED", closureReason: "Случай подтверждён" });
+  const closeReview = await details(reviewer, closurePath);
+  assert.equal(closeReview.kind, "EDIT");
+  assert.deepEqual(closeReview.latestSubmission?.occurrences, []);
+  assert.deepEqual(closeReview.comparison?.fields, [
+    { field: "riskState", before: "REMOVED", after: "MATERIALIZED" },
+    { field: "closureReason", before: "Приняты меры", after: "Случай подтверждён" },
+  ]);
+
+  const project = process.env.PILOT_E2E_COMPOSE_PROJECT;
+  await t.test("старый возврат без снимка", {
+    skip: project ? false : "Задайте PILOT_E2E_COMPOSE_PROJECT отдельной тестовой базы.",
+  }, async () => {
+    assert.ok(project);
+    const legacy = await read<Proposal>(await author.send("/risks", "POST", fields), 201, "createRisk");
+    const legacyPath = `/risks/${legacy.riskId}`;
+    const legacyProposal = `${legacyPath}/proposals/${legacy.versionId}`;
+    async function legacyAction(actor: typeof author, name: string, expectedRevision: number, comment?: string) {
+      return read<Schemas["DraftActionResult"]>(await actor.send(`${legacyPath}/draft/${name}`, "POST", {
+        versionId: legacy.versionId, expectedRevision, comment,
+      }), 200, "actOnRiskDraft");
+    }
+    const sent = await legacyAction(author, "submit", legacy.revision);
+    const returned = await legacyAction(reviewer, "return", sent.revision, "Историческое замечание");
+    assert.match(legacy.versionId, /^[0-9a-f-]{36}$/);
+    // Reproduce the database state of a submission made before the snapshot migration.
+    const deleted = execFileSync("docker", ["compose", "-p", project, "-f", "compose.yaml", "exec", "-T", "db",
+      "psql", "-U", "risk_register", "-d", "risk_register", "-v", "ON_ERROR_STOP=1", "-Atq", "-c",
+      `DELETE FROM risk_proposal_submission_snapshots s USING risk_events e
+       WHERE s.submit_event_id = e.id AND e.version_id = '${legacy.versionId}' RETURNING e.id`],
+    { cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8" });
+    assert.match(deleted.trim(), /^[1-9][0-9]*$/);
+    const saved = await read<Proposal>(await author.send(`${legacyPath}/draft`, "PATCH", {
+      versionId: legacy.versionId, expectedRevision: returned.revision,
+      fields: { title: "Автор дорабатывает старое предложение" }, responseDraft: "Ответ на старое замечание",
+    }), 200, "saveRiskDraft");
+    const historical = await details(reviewer, legacyProposal);
+    assert.equal(historical.status, "RETURNED");
+    assert.equal(historical.latestSubmission, null);
+    assert.equal(historical.comparison, null);
+    assert.equal(historical.editableFields, undefined);
+    assert.equal(historical.responseDraft, undefined);
+    assert.equal(historical.events.at(-1)?.comment, "Историческое замечание");
+    assert.equal((await details(author, legacyProposal)).editableFields?.title, "Автор дорабатывает старое предложение");
+    await error(await reviewer.send(`${legacyPath}/draft`), 404, "NOT_FOUND", "getRiskDraft");
+    const uiUrl = process.env.PILOT_UI_URL ?? (process.env.PILOT_API_URL ? undefined : base);
+    if (uiUrl) {
+      const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+      try {
+        const page = await browser.newPage();
+        const url = new URL(uiUrl);
+        await page.context().addCookies([{ url: `https://${url.hostname}/`, name: "__Host-risk_session",
+          value: reviewer.sessionCookie.slice("__Host-risk_session=".length), secure: true, httpOnly: true, sameSite: "Lax" }]);
+        url.search = new URLSearchParams({ view: "review", risk: legacy.riskId, version: legacy.versionId }).toString();
+        await page.goto(url.href);
+        const card = page.getByRole("tabpanel", { name: "Карточка" });
+        await card.getByText("Статус · Возвращено", { exact: true }).waitFor();
+        await card.getByText("Снимок последней отправки недоступен.", { exact: false }).waitFor();
+        await card.getByText("Сравнение недоступно.", { exact: false }).waitFor();
+        await page.getByRole("link", { name: "История", exact: true }).click();
+        await page.getByRole("tabpanel", { name: "История" }).getByText("Историческое замечание", { exact: true }).waitFor();
+      } finally {
+        await browser.close();
+      }
+    }
+    await legacyAction(author, "submit", saved.revision);
+    const resubmitted = await details(reviewer, legacyProposal);
+    assert.ok(resubmitted.latestSubmission);
+    assert.equal(resubmitted.comparison, null);
+    assert.deepEqual(resubmitted.events.at(-1)?.reply, {
+      returnEventId: historical.events.at(-1)?.id, text: "Ответ на старое замечание",
+    });
+  });
+}

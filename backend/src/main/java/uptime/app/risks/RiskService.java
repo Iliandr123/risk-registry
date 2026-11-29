@@ -1,13 +1,18 @@
 package uptime.app.risks;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.text.Collator;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -16,12 +21,22 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.NullNode;
+import tools.jackson.databind.node.StringNode;
 import uptime.app.accounts.AccountDirectory;
 import uptime.app.accounts.AccountDirectory.Member;
 import uptime.app.http.ApiProblem;
 import uptime.app.risks.DraftFields.RiskState;
 import uptime.app.risks.RiskOccurrence.Content;
 import uptime.app.risks.RiskOccurrence.Cursor;
+import uptime.app.risks.RiskProposalReview.Details;
+import uptime.app.risks.RiskProposalReview.OccurrenceSet;
+import uptime.app.risks.RiskProposalReview.OccurrenceSetVersion;
+import uptime.app.risks.RiskProposalReview.OccurrenceWrite;
+import uptime.app.risks.RiskProposalReview.ReviewEvent;
+import uptime.app.risks.RiskProposalReview.Submission;
+import uptime.app.risks.RiskProposalReviewStore.ResponseDraft;
 import uptime.app.risks.RiskResponses.Assessment;
 import uptime.app.risks.RiskResponses.AssessmentConfirmedEvent;
 import uptime.app.risks.RiskResponses.AssignmentEvent;
@@ -39,8 +54,10 @@ import uptime.app.risks.RiskResponses.Listing;
 import uptime.app.risks.RiskResponses.Participant;
 import uptime.app.risks.RiskResponses.Priority;
 import uptime.app.risks.RiskResponses.Proposal;
+import uptime.app.risks.RiskResponses.ProposalFields;
 import uptime.app.risks.RiskResponses.ProposalKind;
 import uptime.app.risks.RiskResponses.Published;
+import uptime.app.risks.RiskResponses.ReviewQueueItem;
 import uptime.app.risks.RiskResponses.Snapshot;
 import uptime.app.risks.RiskResponses.Summary;
 import uptime.app.risks.RiskResponses.Unblock;
@@ -58,27 +75,34 @@ class RiskService {
     private final RiskGroupStore groups;
     private final AccountDirectory accounts;
     private final RiskCalendar calendar;
+    private final RiskProposalReviewStore reviewStore;
+    private final ObjectMapper json;
 
     record ManualReviewDateEdit(LocalDate expected, LocalDate value) {}
 
     RiskService(RiskStore store, RiskOccurrenceStore occurrenceStore, RiskGroupStore groups, AccountDirectory accounts,
-                RiskCalendar calendar) {
+                RiskCalendar calendar, RiskProposalReviewStore reviewStore, ObjectMapper json) {
         this.store = store;
         this.occurrenceStore = occurrenceStore;
         this.groups = groups;
         this.accounts = accounts;
         this.calendar = calendar;
+        this.reviewStore = reviewStore;
+        this.json = json;
     }
 
     Listing<?> list(Member member, String view, String query, UUID assigneeId, boolean needsAssignment,
-                    Category category, UUID groupId, boolean ungrouped) {
+                    Category category, UUID groupId, boolean ungrouped, boolean reviewRequired) {
         return switch (view) {
             case "active", "archive" -> new Listing<>(view,
-                    summaries(view.equals("archive"), query, assigneeId, needsAssignment, category, groupId, ungrouped));
+                    summaries(view.equals("archive"), query, assigneeId, needsAssignment, category, groupId, ungrouped,
+                            reviewRequired));
             case "mine" -> new Listing<>(view, proposals(member.id()));
             case "review" -> {
                 requireReviewer(member);
-                yield new Listing<>(view, proposals(null));
+                yield new Listing<>(view, store.reviewQueue().stream()
+                        .map(row -> new ReviewQueueItem(proposal(row.version(), row.published()), row.group()))
+                        .toList());
             }
             default -> throw ApiProblem.invalidRequest();
         };
@@ -133,19 +157,24 @@ class RiskService {
     RiskOccurrence createOccurrence(Member member, UUID id, Content content) {
         Risk risk = risk(id, true);
         requireActiveSnapshot(risk, risk.publishedVersionId());
-        return occurrenceStore.insert(id, member.id(), content);
+        RiskOccurrence occurrence = occurrenceStore.insert(id, member.id(), content);
+        store.incrementOccurrenceSetRevision(id);
+        return occurrence;
     }
 
     @Transactional
     RiskOccurrence updateOccurrence(Member member, UUID id, UUID occurrenceId, long revision, Content content) {
         requireOccurrenceChange(member, id, occurrenceId, revision);
-        return occurrenceStore.update(id, occurrenceId, content);
+        RiskOccurrence occurrence = occurrenceStore.update(id, occurrenceId, content);
+        store.incrementOccurrenceSetRevision(id);
+        return occurrence;
     }
 
     @Transactional
     void deleteOccurrence(Member member, UUID id, UUID occurrenceId, long revision) {
         requireOccurrenceChange(member, id, occurrenceId, revision);
         occurrenceStore.delete(id, occurrenceId);
+        store.incrementOccurrenceSetRevision(id);
     }
 
     private void requireOccurrenceChange(Member member, UUID id, UUID occurrenceId, long revision) {
@@ -159,10 +188,102 @@ class RiskService {
         requireTransition(occurrence.revision() == revision);
     }
 
+    OccurrenceSet proposalOccurrences(Member member, UUID id, UUID versionId) {
+        Risk risk = risk(id, false);
+        requireEditableFirst(member, risk, versionId);
+        return new OccurrenceSet(risk.occurrenceSetRevision(), occurrenceStore.all(id));
+    }
+
+    @Transactional
+    OccurrenceWrite createProposalOccurrence(Member member, UUID id, UUID versionId, Content content) {
+        requireEditableFirst(member, risk(id, true), versionId);
+        RiskOccurrence occurrence = occurrenceStore.insert(id, member.id(), content);
+        return new OccurrenceWrite(store.incrementOccurrenceSetRevision(id), occurrence);
+    }
+
+    @Transactional
+    OccurrenceWrite updateProposalOccurrence(Member member, UUID id, UUID versionId, UUID occurrenceId,
+                                             long revision, Content content) {
+        requireEditableFirst(member, risk(id, true), versionId);
+        checkOccurrenceRevision(id, occurrenceId, revision);
+        RiskOccurrence occurrence = occurrenceStore.update(id, occurrenceId, content);
+        return new OccurrenceWrite(store.incrementOccurrenceSetRevision(id), occurrence);
+    }
+
+    @Transactional
+    OccurrenceSetVersion deleteProposalOccurrence(Member member, UUID id, UUID versionId, UUID occurrenceId,
+                                                   long revision) {
+        requireEditableFirst(member, risk(id, true), versionId);
+        checkOccurrenceRevision(id, occurrenceId, revision);
+        occurrenceStore.delete(id, occurrenceId);
+        return new OccurrenceSetVersion(store.incrementOccurrenceSetRevision(id));
+    }
+
+    private void requireEditableFirst(Member member, Risk risk, UUID versionId) {
+        RiskVersion version = version(risk, versionId);
+        if (!version.ownedBy(member)) {
+            throw ApiProblem.notFound();
+        }
+        requireTransition(version.editable() && !risk.published());
+    }
+
+    private void checkOccurrenceRevision(UUID id, UUID occurrenceId, long revision) {
+        RiskOccurrence occurrence = occurrenceStore.find(id, occurrenceId).orElseThrow(ApiProblem::notFound);
+        if (occurrence.revision() != revision) {
+            throw new ApiProblem(409, "OCCURRENCE_REVISION_CONFLICT", "Случай изменился. Обновите список.");
+        }
+    }
+
     Proposal draft(Member member, UUID id) {
         RiskVersion draft = store.draft(id).filter(version -> version.visibleTo(member))
                 .orElseThrow(ApiProblem::notFound);
-        return proposal(draft, risk(id, false));
+        boolean published = risk(id, false).published();
+        if (draft.status() != Status.RETURNED || draft.ownedBy(member)) {
+            return proposal(draft, published);
+        }
+        var lastSubmit = store.events(id).stream()
+                .filter(event -> event.versionId().equals(draft.id()) && event.action() == EventAction.SUBMIT)
+                .reduce((previous, current) -> current).orElseThrow(ApiProblem::notFound);
+        var snapshot = reviewStore.snapshot(lastSubmit.id()).orElseThrow(ApiProblem::notFound);
+        DraftFields fields = published ? draft.fields().mergeCompletion(snapshot.fields())
+                : DraftFields.initial().merge(snapshot.fields());
+        ProposalFields visibleFields = published ? fields
+                : new FirstProposalFields(fields, snapshot.group() == null ? null : snapshot.group().id());
+        return new Proposal(id, draft.id(), draft.revision(), draft.status(),
+                published ? ProposalKind.EDIT : ProposalKind.FIRST, participant(draft.authorId()), visibleFields);
+    }
+
+    Details proposalDetails(Member member, UUID id, UUID versionId) {
+        Risk risk = risk(id, false);
+        RiskVersion version = version(risk, versionId);
+        if (!version.visibleTo(member)) {
+            throw ApiProblem.notFound();
+        }
+        var allEvents = store.events(id);
+        var events = allEvents.stream().filter(event -> event.versionId().equals(versionId))
+                .filter(event -> event.action().isProposalAction()).toList();
+        if (version.status() == Status.APPROVED && events.stream().noneMatch(event -> event.action() == EventAction.APPROVE)) {
+            throw ApiProblem.notFound();
+        }
+        boolean first = !risk.published() || allEvents.stream().filter(event -> event.action() == EventAction.APPROVE)
+                .findFirst().orElseThrow().versionId().equals(versionId);
+        boolean editable = version.ownedBy(member) && version.editable();
+        var editableFields = editable ? proposal(version, !first).fields() : null;
+        JsonNode responseDraft = editable && version.status() == Status.RETURNED
+                ? reviewStore.responseDraft(versionId).<JsonNode>map(draft -> StringNode.valueOf(draft.text()))
+                        .orElse(NullNode.getInstance())
+                : null;
+        var replies = reviewStore.replies(versionId).stream().collect(Collectors.toMap(
+                RiskProposalReviewStore.SubmittedReply::eventId, RiskProposalReviewStore.SubmittedReply::reply));
+        var submissions = events.stream().filter(event -> event.action() == EventAction.SUBMIT).toList();
+        var latest = submissions.isEmpty() ? null : reviewStore.snapshot(submissions.getLast().id()).orElse(null);
+        var previous = submissions.size() < 2 ? null
+                : reviewStore.snapshot(submissions.get(submissions.size() - 2).id()).orElse(null);
+        return new Details(new Identity(version), first ? ProposalKind.FIRST : ProposalKind.EDIT,
+                participant(version.authorId()), editableFields, responseDraft, events.stream()
+                        .map(event -> new ReviewEvent(Long.toString(event.id()), participant(event.actorId()),
+                                event.action(), event.occurredAt(), event.comment(), replies.get(event.id())))
+                        .toList(), latest, RiskProposalReview.compare(previous, latest));
     }
 
     History history(Member member, UUID id) {
@@ -185,7 +306,7 @@ class RiskService {
                 .toList();
         var closedProposals = visibleEvents.stream()
                 .filter(event -> event.action() == EventAction.EDIT_CLOSED_BY_MIGRATION)
-                .map(event -> proposal(versions.get(event.versionId()), risk))
+                .map(event -> proposal(versions.get(event.versionId()), risk.published()))
                 .toList();
         return new History(id, snapshots, visibleEvents.stream().map(event -> historyEvent(event, versions)).toList(),
                 closedProposals);
@@ -195,9 +316,9 @@ class RiskService {
     Proposal create(Member member, JsonNode input) {
         DraftFields fields = DraftFields.initial().merge(input);
         UUID groupId = proposalGroup(input, null);
-        var risk = new Risk(UUID.randomUUID(), null, null, null, null, 1, null, 1);
-        store.insertRisk(risk.id());
-        return proposal(store.insertDraft(risk.id(), member.id(), fields, groupId), risk);
+        UUID riskId = UUID.randomUUID();
+        store.insertRisk(riskId);
+        return proposal(store.insertDraft(riskId, member.id(), fields, groupId), false);
     }
 
     @Transactional
@@ -208,11 +329,11 @@ class RiskService {
             throw conflict();
         }
         DraftFields fields = current.fields().withCompletion(completion.riskState(), completion.closureReason());
-        return proposal(store.insertDraft(id, member.id(), fields, null), risk);
+        return proposal(store.insertDraft(id, member.id(), fields, null), risk.published());
     }
 
     @Transactional
-    Proposal save(Member member, UUID id, UUID versionId, long revision, JsonNode input) {
+    Proposal save(Member member, UUID id, UUID versionId, long revision, JsonNode input, JsonNode responseInput) {
         Risk risk = risk(id, true);
         RiskVersion version = version(risk, versionId);
         requireAuthor(version, member);
@@ -222,9 +343,119 @@ class RiskService {
         }
         DraftFields fields = risk.published() ? version.fields().mergeCompletion(input) : version.fields().merge(input);
         UUID groupId = risk.published() ? version.proposedGroupId() : proposalGroup(input, version.proposedGroupId());
-        boolean unchanged = fields.equals(version.fields()) && Objects.equals(groupId, version.proposedGroupId());
-        return proposal(unchanged ? version : store.save(version, fields, groupId), risk);
+        ResponseDraft current = reviewStore.responseDraft(versionId).orElse(null);
+        ResponseDraft response = proposalResponse(version, responseInput, current);
+        boolean responseChanged = !Objects.equals(current, response);
+        if (responseChanged) {
+            reviewStore.saveResponse(versionId, response);
+        }
+        boolean unchanged = fields.equals(version.fields()) && Objects.equals(groupId, version.proposedGroupId())
+                && !responseChanged;
+        return proposal(unchanged ? version : store.save(version, fields, groupId), risk.published());
     }
+
+    private ResponseDraft proposalResponse(RiskVersion version, JsonNode input, ResponseDraft current) {
+        if (input == null) {
+            return current;
+        }
+        if (version.status() != Status.RETURNED) {
+            throw ApiProblem.invalidRequest();
+        }
+        if (input.isNull()) {
+            return null;
+        }
+        if (!input.isTextual() || input.asText().matches("(?U)[\\s\\uFEFF]*")
+                || input.asText().indexOf(0) >= 0) {
+            throw ApiProblem.invalidRequest();
+        }
+        return new ResponseDraft(reviewStore.latestReturn(version.id()), input.asText());
+    }
+
+    @Transactional
+    Submission submit(Member member, UUID id, UUID versionId, UUID operationId, long revision,
+                      Long occurrenceSetRevision, JsonNode body) {
+        Risk risk = risk(id, true);
+        RiskVersion version = version(risk, versionId);
+        requireAuthor(version, member);
+        byte[] fingerprint = submissionFingerprint(body);
+        var accepted = reviewStore.operation(id, versionId, member.id(), operationId);
+        if (accepted.isPresent()) {
+            var operation = accepted.orElseThrow();
+            if (!Arrays.equals(fingerprint, operation.fingerprint())) {
+                throw new ApiProblem(409, "OPERATION_CONFLICT", "Идентификатор уже использован для другой отправки.");
+            }
+            return operation.result();
+        }
+        requireTransition(version.editable());
+        if (version.revision() != revision) {
+            throw new ApiProblem(409, "PROPOSAL_REVISION_CONFLICT", "Предложение изменилось. Обновите карточку.");
+        }
+        if (risk.published() == (occurrenceSetRevision != null)) {
+            throw ApiProblem.invalidRequest();
+        }
+        if (occurrenceSetRevision != null && occurrenceSetRevision != risk.occurrenceSetRevision()) {
+            throw new ApiProblem(409, "OCCURRENCE_SET_REVISION_CONFLICT", "Случаи изменились. Сверьте актуальный список.");
+        }
+        JsonNode input = body.get("fields");
+        DraftFields fields = risk.published() ? version.fields().mergeCompletion(input) : version.fields().merge(input);
+        UUID groupId = risk.published() ? null : proposalGroup(input, version.proposedGroupId());
+        ResponseDraft response = proposalResponse(version, body.get("responseDraft"),
+                reviewStore.responseDraft(versionId).orElse(null));
+        long eventId = submitVersion(risk, version, fields, groupId, response, calendar.now(), null);
+        RiskVersion submitted = version(risk, versionId);
+        reviewStore.insertOperation(submitted, operationId, fingerprint, eventId);
+        return submission(member, id, versionId, operationId);
+    }
+
+    Submission submission(Member member, UUID id, UUID versionId, UUID operationId) {
+        return reviewStore.operation(id, versionId, member.id(), operationId)
+                .orElseThrow(ApiProblem::notFound).result();
+    }
+
+    private byte[] submissionFingerprint(JsonNode body) {
+        // An object with reordered keys represents the same request.
+        var ordered = new TreeMap<String, Object>();
+        for (String name : body.propertyNames()) {
+            if (!name.equals("operationId") && !name.equals("fields")) {
+                ordered.put(name, body.get(name));
+            }
+        }
+        var fields = new TreeMap<String, JsonNode>();
+        for (String name : body.get("fields").propertyNames()) {
+            fields.put(name, body.get("fields").get(name));
+        }
+        ordered.put("fields", fields);
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(ordered));
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    private long submitVersion(Risk risk, RiskVersion version, DraftFields fields, UUID groupId,
+                               ResponseDraft response, OffsetDateTime now, String comment) {
+        if (risk.published() || fields.riskState() != RiskState.ACTIVE) {
+            fields.requireCompletion();
+        }
+        if (!risk.published()) {
+            fields.requireComplete();
+        }
+        Object snapshotFields = risk.published() ? new CompletionSnapshot(fields.riskState(), fields.closureReason())
+                : new FirstProposalFields(fields, groupId);
+        RiskGroup group = groupId == null ? null : groups.find(groupId).orElseThrow(ApiProblem::invalidRequest);
+        var occurrences = risk.published() ? List.<RiskOccurrence>of() : occurrenceStore.all(risk.id());
+        store.transition(version, Status.IN_REVIEW, fields, groupId);
+        long eventId = store.append(risk.id(), version.id(), version.authorId(), EventAction.SUBMIT, now, comment);
+        reviewStore.insertSnapshot(eventId,
+                new RiskProposalReview.Snapshot(Long.toString(eventId), json.valueToTree(snapshotFields), group, occurrences),
+                response);
+        if (version.status() == Status.RETURNED) {
+            reviewStore.saveResponse(version.id(), null);
+        }
+        return eventId;
+    }
+
+    private record CompletionSnapshot(RiskState riskState, String closureReason) {}
 
     private UUID proposalGroup(JsonNode input, UUID previous) {
         if (!input.has("groupId")) {
@@ -260,17 +491,13 @@ class RiskService {
         }
         checkRevision(version, revision);
         var now = calendar.now();
+        if (action == EventAction.SUBMIT) {
+            requireTransition(version.editable());
+            submitVersion(risk, version, version.fields(), version.proposedGroupId(),
+                    reviewStore.responseDraft(versionId).orElse(null), now, comment);
+            return new Identity(version(risk, versionId));
+        }
         Status target = switch (action) {
-            case SUBMIT -> {
-                requireTransition(version.editable());
-                if (risk.published() || version.fields().riskState() != RiskState.ACTIVE) {
-                    version.fields().requireCompletion();
-                }
-                if (!risk.published()) {
-                    version.fields().requireComplete();
-                }
-                yield Status.IN_REVIEW;
-            }
             case RETURN -> {
                 requireTransition(version.status() == Status.IN_REVIEW);
                 requireComment(comment);
@@ -289,7 +516,7 @@ class RiskService {
                 requireComment(comment);
                 yield Status.CLOSED;
             }
-            case CONFIRM_ASSESSMENT, ASSIGNMENT_CHANGED, ASSIGNMENT_MIGRATED, GROUP_CHANGED, FIELDS_UPDATED,
+            case SUBMIT, CONFIRM_ASSESSMENT, ASSIGNMENT_CHANGED, ASSIGNMENT_MIGRATED, GROUP_CHANGED, FIELDS_UPDATED,
                     EDIT_CLOSED_BY_MIGRATION ->
                     throw new IllegalArgumentException("Expected a proposal action");
         };
@@ -312,6 +539,9 @@ class RiskService {
                 return new Identity(updated);
             }
             store.publish(id, updated.id(), risk.assessmentDate(), risk.manualReviewDate());
+        }
+        if (target == Status.CLOSED || target == Status.WITHDRAWN) {
+            reviewStore.saveResponse(versionId, null);
         }
         store.append(id, versionId, member.id(), action, now, comment);
         return new Identity(updated);
@@ -384,7 +614,7 @@ class RiskService {
     }
 
     private List<Summary> summaries(boolean archive, String query, UUID assigneeId, boolean needsAssignment,
-                                    Category category, UUID groupId, boolean ungrouped) {
+                                    Category category, UUID groupId, boolean ungrouped, boolean reviewRequired) {
         String search = query == null ? "" : query.strip().toLowerCase(Locale.ROOT);
         LocalDate today = calendar.today();
         Collator titles = Collator.getInstance(Locale.forLanguageTag("ru"));
@@ -401,6 +631,7 @@ class RiskService {
                             Assessment.from(row.assessmentDate(), row.manualReviewDate(), fields.riskState(), today),
                             row.hasOpenDraft());
                 })
+                .filter(item -> !reviewRequired || item.assessment().reviewRequired())
                 .sorted(Comparator.<Summary>comparingInt(item -> item.priority().score()).reversed()
                         .thenComparing(Summary::title, titles).thenComparing(Summary::riskId))
                 .toList();
@@ -412,13 +643,15 @@ class RiskService {
     }
 
     private List<Proposal> proposals(UUID authorId) {
-        return store.proposals(authorId).stream().map(version -> proposal(version, risk(version.riskId(), false))).toList();
+        return store.proposals(authorId).stream()
+                .map(version -> proposal(version, risk(version.riskId(), false).published()))
+                .toList();
     }
 
-    private Proposal proposal(RiskVersion version, Risk risk) {
-        return new Proposal(risk.id(), version.id(), version.revision(), version.status(),
-                risk.published() ? ProposalKind.EDIT : ProposalKind.FIRST,
-                participant(version.authorId()), risk.published() ? version.fields()
+    private Proposal proposal(RiskVersion version, boolean published) {
+        return new Proposal(version.riskId(), version.id(), version.revision(), version.status(),
+                published ? ProposalKind.EDIT : ProposalKind.FIRST,
+                participant(version.authorId()), published ? version.fields()
                         : new FirstProposalFields(version.fields(), version.proposedGroupId()));
     }
 

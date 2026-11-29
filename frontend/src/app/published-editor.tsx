@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { ApiError, errorMessage, type Account, type Api, type Fields, type PublishedRisk, type PublishedRiskUpdate } from "./api";
 import { dateLabel, FieldEditor } from "./risk-fields";
+import { RiskFormField, useRiskFormErrors } from "./risk-form";
+import { useUnsavedChanges } from "./unsaved-changes";
 
 type Field = keyof PublishedRiskUpdate["fields"];
 
@@ -50,6 +52,10 @@ export function PublishedEditor({ api, risk, account, onSaved, onCancel }: {
   const [reconciling, setReconciling] = useState(false);
   const [latest, setLatest] = useState<PublishedRisk | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const { form, errors, setErrors, validate } = useRiskFormErrors(busy || unavailable);
+  const changed = fieldNames.filter((key) => fields[key] !== (base[key] ?? null));
+  const dateChanged = manualReviewDate !== baseReviewDate;
+  useUnsavedChanges(changed.length > 0 || dateChanged);
 
   async function loadLatest() {
     try {
@@ -70,24 +76,20 @@ export function PublishedEditor({ api, risk, account, onSaved, onCancel }: {
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (reconciling || unavailable) return;
-    if (!fields.title?.trim() || !fields.cause?.trim() || !fields.possibleEvent?.trim()
-      || !fields.productConsequences?.trim()) {
-      setError("Заполните обязательные поля риска.");
-      return;
-    }
-    setBusy(true);
+    if (busy || reconciling || unavailable) return;
     setError("");
+    if (!validate(true)) return;
+    setBusy(true);
     try {
-      const changed = fieldNames.filter((key) => fields[key] !== (base[key] ?? null));
       const updated = await api.updatePublished(risk.riskId, {
         expectedPublishedVersionId: base.versionId,
         fields: Object.fromEntries(changed.map((key) => [key, fields[key]])),
-        ...(manualReviewDate !== baseReviewDate && { manualReviewDate, expectedManualReviewDate: baseReviewDate }),
+        ...(dateChanged && { manualReviewDate, expectedManualReviewDate: baseReviewDate }),
       });
       await onSaved(updated, updated.snapshot.versionId !== base.versionId);
     } catch (error) {
       setError(errorMessage(error));
+      if (error instanceof ApiError) setErrors(error.fieldErrors);
       if (error instanceof ApiError && error.code === "RISK_CONFLICT") {
         setReconciling(true);
         setLatest(null);
@@ -101,14 +103,15 @@ export function PublishedEditor({ api, risk, account, onSaved, onCancel }: {
     }
   }
 
-  return <form className="stack" onSubmit={save} aria-label="Редактирование опубликованного риска">
+  return <form ref={form} className="stack" noValidate onSubmit={save} aria-label="Редактирование опубликованного риска">
     <fieldset className="stack" disabled={busy || unavailable}>
-      <FieldEditor fields={fields} setFields={setFields} published />
+      <FieldEditor fields={fields} setFields={setFields} published errors={errors} />
       <div className="stack">
-        <label>{manualReviewDateLabel}
-          <input type="date" value={manualReviewDate ?? ""} aria-describedby="manual-review-date-help"
-            onChange={(event) => setManualReviewDate(event.target.value || null)} />
-        </label>
+        <RiskFormField name="manualReviewDate" label={manualReviewDateLabel} description="manual-review-date-help"
+          error={errors.manualReviewDate}>{(control) =>
+          <input {...control} type="date" value={manualReviewDate ?? ""}
+            onChange={(event) => setManualReviewDate(event.target.value || null)} />}
+        </RiskFormField>
         <small id="manual-review-date-help" className="muted">Пустое поле возвращает срок через три месяца от даты оценки.</small>
         {manualReviewDate && <button type="button" onClick={() => setManualReviewDate(null)}>Сбросить ручную дату</button>}
       </div>

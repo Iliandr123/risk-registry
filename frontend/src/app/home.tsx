@@ -6,6 +6,7 @@ import { ApiError, createApi, errorMessage, type Account, type Api, type RiskGro
 import { RiskGroups } from "./risk-groups";
 import { Register, type InitialRegister } from "./register";
 import { sections, type View } from "./navigation";
+import { UnsavedChanges, useConfirmDiscard } from "./unsaved-changes";
 
 type Session = Account | "password" | "guest" | null;
 
@@ -20,6 +21,11 @@ export type InitialPage = {
 };
 
 export function Home({ initial }: { initial: InitialPage }) {
+  return <UnsavedChanges><Workspace initial={initial} /></UnsavedChanges>;
+}
+
+function Workspace({ initial }: { initial: InitialPage }) {
+  const confirmDiscard = useConfirmDiscard();
   const [session, setSession] = useState(initial.session);
   const [view, setView] = useState(initial.view);
   const [error, setError] = useState(initial.error ?? "");
@@ -32,6 +38,7 @@ export function Home({ initial }: { initial: InitialPage }) {
   const api = useMemo(() => createApi(endSession), [endSession]);
 
   async function signOut() {
+    if (!confirmDiscard()) return;
     setSigningOut(true);
     setError("");
     try {

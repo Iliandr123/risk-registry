@@ -1,20 +1,32 @@
 import { useState, type FormEvent } from "react";
-import { ApiError, errorMessage, type Account, type Api, type RiskOccurrence, type RiskOccurrencePage } from "./api";
+import {
+  ApiError, errorMessage, type Account, type Api, type ProposalDetails, type ProposalOccurrenceSet,
+  type RiskOccurrence, type RiskOccurrencePage,
+} from "./api";
+import { useUnsavedChanges } from "./unsaved-changes";
 
 const utcDate = new Intl.DateTimeFormat("ru-RU", {
   dateStyle: "medium", timeStyle: "medium", timeZone: "UTC",
 });
 
-export function RiskOccurrences({ api, riskId, account, active, initial, onReload }: {
+export function RiskOccurrences({ api, riskId, account, active, initial, onReload, proposal }: {
   api: Api; riskId: string; account: Account; active: boolean; initial: RiskOccurrencePage; onReload: () => void;
+  proposal?: {
+    address: ProposalDetails;
+    current: ProposalOccurrenceSet | null;
+    onChange: (current: ProposalOccurrenceSet) => void;
+  };
 }) {
-  const [page, setPage] = useState(initial);
+  const [publishedPage, setPage] = useState(initial);
+  const page = proposal ? { items: proposal.current?.items ?? initial.items, nextCursor: null } : publishedPage;
   const [editor, setEditor] = useState<{ occurrence?: RiskOccurrence; text: string; url: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [reloadRequired, setReloadRequired] = useState(false);
   const locked = busy || reloadRequired;
   const { nextCursor } = page;
+  useUnsavedChanges(editor !== null && (editor.text !== (editor.occurrence?.text ?? "")
+    || editor.url !== (editor.occurrence?.url ?? "")));
 
   function edit(occurrence?: RiskOccurrence) {
     setError("");
@@ -42,7 +54,8 @@ export function RiskOccurrences({ api, riskId, account, active, initial, onReloa
       await operation();
       setEditor(null);
       try {
-        setPage(await api.occurrences(riskId));
+        if (proposal) proposal.onChange(await api.proposalOccurrences(proposal.address));
+        else setPage(await api.occurrences(riskId));
       } catch {
         setError("Изменение сохранено. Не удалось обновить список случаев.");
         setReloadRequired(true);
@@ -66,7 +79,12 @@ export function RiskOccurrences({ api, riskId, account, active, initial, onReloa
       return;
     }
     const { occurrence } = editor;
-    mutate(() => occurrence ? api.updateOccurrence(riskId, occurrence, fields) : api.createOccurrence(riskId, fields));
+    if (proposal) {
+      mutate(() => occurrence ? api.updateProposalOccurrence(proposal.address, occurrence, fields)
+        : api.createProposalOccurrence(proposal.address, fields));
+    } else {
+      mutate(() => occurrence ? api.updateOccurrence(riskId, occurrence, fields) : api.createOccurrence(riskId, fields));
+    }
   }
 
   function loadMore(cursor: string) {
@@ -79,6 +97,7 @@ export function RiskOccurrences({ api, riskId, account, active, initial, onReloa
 
   return <section className="panel risk-panel stack" aria-labelledby="risk-occurrences-heading">
     <h2 id="risk-occurrences-heading">Случаи проявления риска</h2>
+    {proposal?.current && <p className="notice">После утверждения предложения эти случаи станут доступны всей команде.</p>}
     {active && !editor && <button disabled={locked} onClick={() => edit()}>Добавить случай</button>}
     {active && editor && <form onSubmit={save}>
       <fieldset className="stack" disabled={locked}>
@@ -105,11 +124,12 @@ export function RiskOccurrences({ api, riskId, account, active, initial, onReloa
         </small>
         {occurrence.text && <p>{occurrence.text}</p>}
         {occurrence.url && <a href={occurrence.url} target="_blank" rel="noreferrer">{occurrence.url}</a>}
-        {active && (account.id === occurrence.author.id || account.isReviewer || account.isAdmin) &&
+        {active && (proposal || account.id === occurrence.author.id || account.isReviewer || account.isAdmin) &&
           <div className="actions">
             <button disabled={locked || !!editor} onClick={() => edit(occurrence)}>Исправить</button>
             <button disabled={locked || !!editor} onClick={() => {
-              if (window.confirm("Удалить случай проявления риска?")) mutate(() => api.deleteOccurrence(riskId, occurrence));
+              if (window.confirm("Удалить случай проявления риска?")) mutate(() => proposal
+                ? api.deleteProposalOccurrence(proposal.address, occurrence) : api.deleteOccurrence(riskId, occurrence));
             }}>Удалить</button>
           </div>}
       </li>)}</ul>}

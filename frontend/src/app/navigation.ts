@@ -3,6 +3,11 @@ import type { RiskList } from "./api";
 export type RegisterView = RiskList["view"];
 export type View = RegisterView | "accounts" | "groups" | "password";
 export type Query = Record<string, string | string[] | undefined>;
+export type CardTab = "card" | "occurrences" | "history";
+
+export function cardTab(value: unknown): CardTab {
+  return value === "occurrences" || value === "history" ? value : "card";
+}
 
 export const sections: { id: View; label: string; icon: string }[] = [
   { id: "active", label: "Активные риски", icon: "▤" },
@@ -24,5 +29,6 @@ export function registerUrl(view: RegisterView, query: Query) {
       params.set(name, value.trim());
     }
   }
+  if (view === "active" && query.reviewRequired === "true") params.set("reviewRequired", "true");
   return params;
 }

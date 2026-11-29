@@ -10,6 +10,7 @@ const button = (page: Page | Locator, name: string) => page.getByRole("button", 
 const link = (page: Page | Locator, name: string) => page.getByRole("link", { name, exact: true });
 const heading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true });
 const text = (page: Page | Locator, value: string) => page.getByText(value, { exact: true });
+const tab = (page: Page, name: string) => link(page.getByRole("navigation", { name: "Разделы карточки" }), name).click();
 const dateLabel = (date: string) => new Intl.DateTimeFormat("ru-RU", {
   dateStyle: "medium", timeZone: "UTC",
 }).format(new Date(date));
@@ -65,7 +66,8 @@ test("рабочий пилот: первый вход, роли, отзыв с�
   assert.ok(adminLogin && adminPassword, "Настройте PILOT_ADMIN_LOGIN и PILOT_ADMIN_PASSWORD для отдельной тестовой базы.");
   await withBrowser(async (browser) => {
     const admin = await browser.newPage({ viewport: { width: 1400, height: 950 } });
-    const author = await browser.newPage();
+    const authorContext = await browser.newContext();
+    const author = await authorContext.newPage();
     const reviewer = await browser.newPage();
     const stale = await browser.newPage();
     const suffix = randomUUID().slice(0, 8);
@@ -115,7 +117,9 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     const privateHistory = await reviewer.request.get(`${base}/api/risks/${riskId}/history`);
     assert.equal(privateHistory.status(), 404);
     await button(author, "Отправить на ревью").click();
-    await text(author, "Заполните поля со звёздочкой перед отправкой на ревью.").waitFor();
+    const invalidCause = author.locator('textarea[name="cause"][aria-invalid="true"]:focus');
+    await invalidCause.waitFor();
+    assert.equal(await invalidCause.getAttribute("aria-describedby") !== null, true);
     await author.getByLabel("Причина *", { exact: true }).fill("Ручная сортировка заявок.");
     await author.getByLabel("Возможное событие *", { exact: true }).fill("Очередь заявок растёт.");
     await author.getByLabel("Последствия для продукта *", { exact: true }).fill("Пользователи поздно получают доступ.");
@@ -138,16 +142,103 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await text(reviewer, "Предложение возвращено автору.").waitFor();
     await button(stale, "Утвердить").click();
     await button(stale, "Обновить карточку").click();
-    await text(stale, "Возвращено").waitFor();
+    await text(stale, "Статус · Возвращено").waitFor();
     assert.equal(await button(stale, "Утвердить").count(), 0);
+    const reviewUrl = stale.url();
+    await stale.reload();
+    await text(stale, "Статус · Возвращено").waitFor();
 
     await openListedRisk(author, "Мои предложения", title);
     await author.getByRole("heading", { name: title, exact: true }).waitFor();
     await author.getByText(explanation, { exact: false }).first().waitFor();
+    const authorUrl = author.url();
+    const versionId = new URL(authorUrl).searchParams.get("version");
+    const response = author.getByLabel("Ответ на замечание");
+    const firstReply = "Срок указан в инструкции для операторов.";
+    await response.fill(firstReply);
+    await button(author, "Сохранить черновик").click();
+    await text(author, "Черновик сохранён.").waitFor();
+    await author.reload();
+    assert.equal(await response.inputValue(), firstReply);
+    await stale.reload();
+    assert.equal(await text(stale, firstReply).count(), 0);
+
+    const submissions = `${base}/api/risks/${riskId}/proposals/${versionId}/submissions`;
+    let acceptedOperation = "";
+    await author.route(submissions, async (route) => {
+      acceptedOperation = route.request().postDataJSON().operationId;
+      assert.equal((await route.fetch()).status(), 200);
+      await route.abort();
+    }, { times: 1 });
+    await button(author, "Отправить на ревью").click();
+    await text(author, "Предложение отправлено на ревью.").waitFor();
+    assert.ok(acceptedOperation);
+    assert.equal((await author.request.get(`${submissions}/${acceptedOperation}`)).status(), 200);
+    await reviewer.goto(reviewUrl);
+    const reviewCard = reviewer.getByRole("tabpanel", { name: "Карточка" });
+    await text(reviewCard, firstReply).waitFor();
+    await text(reviewCard, "Поля и случаи не изменились").waitFor();
+
+    async function returnAgain(comment: string) {
+      await returnForm.locator("summary").click();
+      await returnForm.getByLabel("Пояснение").fill(comment);
+      await button(returnForm, "Вернуть автору").click();
+      await text(reviewer, "Статус · Возвращено").waitFor();
+      await author.goto(authorUrl);
+      await response.waitFor();
+    }
+    const secondComment = "Приложите известные случаи.";
+    await returnAgain(secondComment);
+    const secondReply = "Приложен случай из очереди.";
+    const example = "Обработка заявки заняла три дня.";
+    await response.fill(secondReply);
+    const otherTab = await authorContext.newPage();
+    await otherTab.goto(authorUrl);
+    await tab(otherTab, "Случаи проявления");
+    await button(otherTab, "Добавить случай").click();
+    await otherTab.getByLabel("Описание случая").fill(example);
+    await button(otherTab, "Сохранить случай").click();
+    await text(otherTab, example).waitFor();
+    await otherTab.close();
+    const caseConflict = author.waitForResponse((response) => response.url() === submissions && response.request().method() === "POST");
+    await button(author, "Отправить на ревью").click();
+    const conflictResponse = await caseConflict;
+    assert.equal(conflictResponse.status(), 409);
+    assert.equal((await conflictResponse.json()).code, "OCCURRENCE_SET_REVISION_CONFLICT");
+    await text(author.getByRole("tabpanel", { name: "Случаи проявления" }), example).waitFor();
+    await tab(author, "Карточка");
+    assert.equal(await response.inputValue(), secondReply);
+    assert.equal(await author.getByLabel("Название *", { exact: true }).inputValue(), title);
+
+    const retryBodies: string[] = [];
+    await author.route(submissions, async (route) => {
+      retryBodies.push(route.request().postData()!);
+      if (retryBodies.length === 1) await route.abort();
+      else await route.continue();
+    }, { times: 2 });
+    await button(author, "Отправить на ревью").click();
+    await author.getByRole("alert").filter({ hasText: "Результат отправки пока неизвестен." }).waitFor();
+    await button(author, "Повторить отправку").click();
+    await text(author, "Статус · На ревью").waitFor();
+    assert.equal(retryBodies.length, 2);
+    assert.equal(retryBodies[0], retryBodies[1]);
+    await reviewer.goto(reviewUrl);
+    await text(reviewCard, secondReply).waitFor();
+    await text(reviewCard, "Изменились только случаи проявления.").waitFor();
+    await text(reviewCard, example).waitFor();
+    await tab(reviewer, "История");
+    const discussion = reviewer.getByRole("tabpanel", { name: "История" });
+    await text(discussion.locator("li").filter({ hasText: explanation }), firstReply).waitFor();
+    await text(discussion.locator("li").filter({ hasText: secondComment }), secondReply).waitFor();
+    await tab(reviewer, "Карточка");
+    await returnAgain("Укажите срок в самом предложении.");
+
     await author.getByLabel("Возможное событие *", { exact: true }).fill("Очередь заявок превышает два дня.");
     await button(author, "Отправить на ревью").click();
     await text(author, "Предложение отправлено на ревью.").waitFor();
     await openListedRisk(reviewer, "На ревью", title);
+    await text(reviewCard, "До · Очередь заявок растёт.").waitFor();
+    await text(reviewCard, "После · Очередь заявок превышает два дня.").waitFor();
     await button(reviewer, "Утвердить").click();
     await text(reviewer, "Версия утверждена.").waitFor();
     await reviewer.reload();
@@ -155,6 +246,7 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await button(reviewer, "Назначить ответственного").click();
     await reviewer.getByLabel("Выбор ответственного").selectOption({ label: authorName });
     await button(reviewer, "Сохранить назначение").click();
+    await tab(reviewer, "История");
     await text(reviewer, `Не назначен → ${authorName}`).waitFor();
 
     await link(author.getByRole("navigation"), "Активные риски").click();
@@ -171,7 +263,9 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await author.getByLabel("Решение и меры", { exact: true }).fill(mitigation);
     await button(author, "Сохранить изменения").click();
     await text(author, "Изменения опубликованы.").waitFor();
+    await tab(author, "История");
     await text(author, `${note} → ${mitigation}`).waitFor();
+    await tab(author, "Карточка");
     const manualDate = new Date(Date.now() + 150 * 86_400_000).toISOString().slice(0, 10);
     const manualLabel = dateLabel(manualDate);
     const assessment = author.locator(".assessment");
@@ -180,13 +274,17 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await author.getByLabel("Ручная дата пересмотра", { exact: true }).fill(manualDate);
     await button(author, "Сохранить изменения").click();
     await text(assessment, manualLabel).waitFor();
+    await tab(author, "История");
     await historyChange.waitFor();
+    await tab(author, "Карточка");
 
     await button(author, "Редактировать").click();
     await author.getByLabel("Вероятность *", { exact: true }).fill("3");
     await button(author, "Сохранить изменения").click();
-    await text(author, "2 → 3").waitFor();
     await text(assessment, manualLabel).waitFor();
+    await tab(author, "История");
+    await text(author, "2 → 3").waitFor();
+    await tab(author, "Карточка");
 
     const composeProject = process.env.PILOT_E2E_RESTART_PROJECT;
     if (composeProject) {
@@ -196,9 +294,11 @@ test("рабочий пилот: первый вход, роли, отзыв с�
       execFileSync("docker", [...compose, "up", "--wait", "--wait-timeout", "45"], { cwd, timeout: 55_000 });
       await author.reload();
       await text(assessment, manualLabel).waitFor();
+      await tab(author, "История");
       await historyChange.waitFor();
       await text(author, `${note} → ${mitigation}`).waitFor();
       await text(author, "2 → 3").waitFor();
+      await tab(author, "Карточка");
     }
 
     await link(reviewer.getByRole("navigation"), "Активные риски").click();
@@ -227,6 +327,7 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     assert.ok(automatic.reviewDueDate < manualDate);
     await text(reviewer, "Оценка подтверждена.").waitFor();
     await text(reviewerAssessment, dateLabel(automatic.reviewDueDate)).waitFor();
+    await tab(reviewer, "История");
     await text(reviewer, `Снята ручная дата пересмотра · ${manualLabel}`).waitFor();
     await link(reviewer, "← К списку").click();
     await reviewerRow.getByRole("cell", { name: dateLabel(automatic.reviewDueDate), exact: true }).waitFor();
@@ -235,10 +336,12 @@ test("рабочий пилот: первый вход, роли, отзыв с�
 
     const occurrences = (page: Page) => page.getByRole("region", { name: "Случаи проявления риска" });
     const occurrence = "Сортировка заявок заняла два дня.";
+    await tab(author, "Случаи проявления");
     await button(occurrences(author), "Добавить случай").click();
     await occurrences(author).getByLabel("Описание случая").fill(occurrence);
     await button(occurrences(author), "Сохранить случай").click();
     await text(occurrences(author), occurrence).waitFor();
+    await tab(author, "Карточка");
     await button(author, "Завершить риск").click();
     await author.getByLabel("Состояние риска").selectOption("REMOVED");
     await author.getByLabel("Причина завершения *", { exact: true }).fill("Ручная очередь устранена.");
@@ -252,16 +355,20 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await button(reviewer, "Подтвердить оценку").click();
     await text(reviewer, "Оценка подтверждена.").waitFor();
     await openListedRisk(reviewer, "На ревью", title);
+    await tab(reviewer, "Случаи проявления");
     await text(occurrences(reviewer), occurrence).waitFor();
-    await button(occurrences(reviewer), "Исправить").waitFor();
+    await button(occurrences(reviewer).getByRole("listitem").filter({ hasText: occurrence }), "Исправить").waitFor();
+    await tab(reviewer, "Карточка");
     await button(reviewer, "Утвердить").click();
     await text(reviewer, "Версия утверждена.").waitFor();
     await openListedRisk(author, "Архив", title);
     await text(author, mitigation).first().waitFor();
     await text(author, authorName).first().waitFor();
+    await text(author, "Ручная очередь устранена.").first().waitFor();
+    await tab(author, "Случаи проявления");
     await text(occurrences(author), occurrence).waitFor();
     assert.equal(await occurrences(author).getByRole("button", { name: /Добавить случай|Исправить|Удалить/ }).count(), 0);
-    await text(author, "Ручная очередь устранена.").first().waitFor();
+    await tab(author, "История");
     await author.locator("summary").filter({ hasText: `Версия 1 · ${title}` }).click();
     await text(author.locator("details[open]"), note).waitFor();
     if (process.env.PILOT_COMPLETION_SCREENSHOT) {
