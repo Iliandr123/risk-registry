@@ -14,7 +14,7 @@ security:
   - SessionCookie: []
 tags:
   - name: Аутентификация и профиль
-    description: CSRF-токен, вход, выход, текущий профиль и смена пароля.
+    description: CSRF-токен, вход, выход, текущий профиль, смена пароля и управление MCP-токеном.
   - name: Администрирование
     description: Управление учётными записями и справочником групп рисков.
   - name: Участники
@@ -157,6 +157,75 @@ paths:
                   value: { code: INVALID_CURRENT_PASSWORD, message: Текущий пароль неверен. }
                 csrf:
                   value: { code: CSRF_REJECTED, message: Обновите CSRF-токен и повторите запрос. }
+
+  /me/mcp-token:
+    get:
+      operationId: getMcpTokenStatus
+      tags: [Аутентификация и профиль]
+      summary: Прочитать состояние персонального MCP-токена
+      description: Доступно владельцу с рабочей веб-сессией. Ответ содержит только состояние и срок действия.
+      responses:
+        '200':
+          description: Текущее состояние токена
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpTokenStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      operationId: issueMcpToken
+      tags: [Аутентификация и профиль]
+      summary: Выпустить или заменить персональный MCP-токен
+      description: |
+        Выпустить токен текущему участнику на 30 дней с момента выпуска.
+        Замена атомарна и сразу прекращает действие предыдущего токена.
+        Секрет возвращается однократно в этом ответе и не записывается в журналы.
+        Каждый успешный POST выпускает новый токен.
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      responses:
+        '201':
+          description: Секрет нового токена и срок действия
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedMcpToken'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrCsrfRejected'
+    delete:
+      operationId: revokeMcpToken
+      tags: [Аутентификация и профиль]
+      summary: Отозвать персональный MCP-токен
+      description: |
+        Отзыв сразу прекращает доступ с текущим токеном. При отсутствии токена
+        повторный отзыв также успешен. Отключение аккаунта, изменение ролей,
+        смена или сброс пароля также отзывают токен. Восстановление доступа
+        к аккаунту не возобновляет действие отозванного токена.
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      responses:
+        '204':
+          description: Токен отозван или отсутствовал
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrCsrfRejected'
 
   /admin/accounts:
     get:
@@ -391,7 +460,7 @@ paths:
             default: active
         - name: q
           in: query
-          description: Поиск по названию, причине, возможному событию и последствиям для продукта
+          description: Поиск по названию и любой из четырёх частей описания
           schema: { type: string }
         - name: assignee
           in: query
@@ -513,14 +582,15 @@ paths:
         архивного риска, устаревшей опубликованной версии или несовпадения
         expectedManualReviewDate с текущей ручной датой возвращается 409 RISK_CONFLICT.
 
-        Пропущенные поля сохраняют текущие значения. Null очищает заметку или
-        ссылку. Если manualReviewDate пропущено, ручная дата сохраняется. Null
+        Пропущенные поля сохраняют текущие значения. Null очищает immediateEffect,
+        loss, заметку или ссылку. Если manualReviewDate пропущено, ручная дата сохраняется. Null
         возвращает автоматический срок. При передаче manualReviewDate нужно передать
         expectedManualReviewDate из исходной карточки, включая null. Новая ручная
         дата должна быть корректной календарной датой в формате YYYY-MM-DD и быть
         не раньше текущего дня команды. Уже сохранённую просроченную дату можно
         оставить. Недопустимый запрос даёт 400 без сохранения изменений.
-        Сервер проверяет всю карточку после применения полей.
+        Сервер проверяет всю карточку после применения полей. Обязательны название,
+        trigger, userOrProductImpact и обе оценки.
         При актуальных исходных данных и совпадении значений возвращается текущая карточка
         без новой версии и события. Изменение сразу публикуется и создаёт одно
         событие FIELDS_UPDATED, в том числе при изменении только ручной даты.
@@ -972,12 +1042,16 @@ paths:
         - submit — отправка ранее сохранённых полей для существующих клиентов.
           Для атомарной отправки с проверкой состава случаев и подтверждением
           результата предназначен submitRiskProposal. Автор отправляет DRAFT или
-          RETURNED. Для первого предложения обязательны название, причина,
-          возможное событие, последствия для продукта
-          и оценки. Для завершения обязательны REMOVED или MATERIALIZED и непустая
+          RETURNED. Для первого предложения обязательны название, trigger,
+          userOrProductImpact и оценки. Для завершения обязательны REMOVED или MATERIALIZED и непустая
           причина в closureReason.
         - return — ревьюер возвращает IN_REVIEW автору. Требуется непустой comment.
         - approve — ревьюер утверждает IN_REVIEW, включая собственное предложение.
+          Для первого предложения можно передать reviewEdits. Сервер применяет
+          правки, проверяет итоговые обязательные поля и оценки, затем публикует
+          риск в одной транзакции. Снимки отправок сохраняют исходные значения.
+          Без reviewEdits действует обычное утверждение первого предложения или
+          предложения о завершении. Пояснение для утверждения не требуется.
           Риск впервые публикуется без ответственного и с группой первого предложения.
           Событие первого утверждения содержит название группы или null. При
           утверждении завершения статус и причина применяются к последней
@@ -990,8 +1064,13 @@ paths:
           в статусе IN_REVIEW или RETURNED. Требуется непустой comment. Первый
           приватный черновик недоступен для этого действия.
 
-        Устаревшее действие участника с правами на переданную версию возвращает 409
-        без изменений. Это относится и к одновременным отзыву и утверждению.
+        Для участника с правами на переданную версию устаревшая ревизия или
+        несовместимый с действием статус дают 409 RISK_CONFLICT без изменений.
+        Это относится и к одновременным отзыву и утверждению.
+        Недопустимая форма reviewEdits, неизвестные поля, недействительные значения,
+        передача reviewEdits для другого действия или для утверждения актуального
+        предложения о завершении дают 400 INVALID_REQUEST. Ошибки итогового
+        заполнения также дают 400 INVALID_REQUEST с fieldErrors по именам полей.
       security:
         - SessionCookie: []
           CsrfHeader: []
@@ -1035,6 +1114,8 @@ paths:
         Автор в DRAFT и RETURNED получает текущие поля. Ревьюер при возврате
         видит текущий статус и только последний снимок отправки. Если последняя
         отправка была до появления снимков, доступны статус и история.
+        Для видимого первого предложения в IN_REVIEW без снимка последней
+        отправки ревьюер также получает reviewFields из текущей версии.
         Приватный ответ до отправки видит только автор. Обсуждение, снимки и
         сравнение доступны по правам предложения, в том числе после публикации.
         Публичная карточка и общий список не включают эти данные.
@@ -1064,8 +1145,8 @@ paths:
       summary: Атомарно сохранить и отправить предложение на ревью
       description: |
         Только автор DRAFT или RETURNED. Для первого предложения после применения
-        полей обязательны название, причина, возможное событие, последствия для
-        продукта и оценки. Для завершения обязательны REMOVED или MATERIALIZED и
+        полей обязательны название, trigger, userOrProductImpact и оценки.
+        Для завершения обязательны REMOVED или MATERIALIZED и
         непустая причина в closureReason. Поля и ответ используют правила
         сохранения черновика. Ответ при повторной отправке связывается с последним
         событием RETURN, после чего приватный черновик ответа очищается.
@@ -1342,6 +1423,10 @@ components:
       name: X-CSRF-Token
       description: Токен из GET /csrf, привязанный к контексту до входа или к текущей сессии.
   headers:
+    NoStore:
+      required: true
+      description: Запрещает хранить ответ в кэше.
+      schema: { type: string, const: no-store }
     SessionCookie:
       description: |
         Устанавливает cookie сессии с Path=/, Secure, HttpOnly и SameSite=Lax.
@@ -1426,9 +1511,10 @@ components:
             $ref: '#/components/schemas/Error'
           example:
             code: INVALID_REQUEST
-            message: Укажите вероятность целым числом от 1 до 10.
+            message: Заполните обязательные поля риска.
             fieldErrors:
-              likelihood: Укажите целое число от 1 до 10.
+              trigger: Заполните это поле.
+              userOrProductImpact: Заполните это поле.
     InvalidCredentials:
       description: Вход отклонён
       content:
@@ -1580,6 +1666,7 @@ components:
         message: { type: string }
         fieldErrors:
           type: object
+          description: Ошибки по ключам запроса, включая trigger и userOrProductImpact при отсутствии обязательного текста.
           additionalProperties: { type: string }
     CsrfToken:
       type: object
@@ -1587,6 +1674,38 @@ components:
       required: [token]
       properties:
         token: { type: string, minLength: 1 }
+    McpTokenStatus:
+      type: object
+      additionalProperties: false
+      required: [status, expiresAt]
+      properties:
+        status:
+          type: string
+          enum: [ABSENT, ACTIVE, EXPIRED]
+          description: ABSENT — токен не выпускался или отозван. EXPIRED — срок действия вышел.
+        expiresAt:
+          type: [string, 'null']
+          format: date-time
+          description: Момент истечения в UTC. Для ABSENT возвращается null.
+      if:
+        properties:
+          status: { const: ABSENT }
+      then:
+        properties:
+          expiresAt: { type: 'null' }
+      else:
+        properties:
+          expiresAt: { type: string, pattern: 'Z$' }
+    IssuedMcpToken:
+      type: object
+      additionalProperties: false
+      required: [token, expiresAt]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          description: Секрет для заголовка Authorization Bearer на MCP-маршруте.
+        expiresAt: { type: string, format: date-time, pattern: 'Z$' }
     LoginRequest:
       type: object
       additionalProperties: false
@@ -1816,16 +1935,17 @@ components:
       unevaluatedProperties: false
     PublishedRiskPatchFields:
       type: object
+      description: Пропуск сохраняет поле. Null или пустой текст очищает immediateEffect и loss.
       additionalProperties: false
       properties:
         title:
           $ref: '#/components/schemas/NonBlankText'
-        cause:
+        trigger:
           $ref: '#/components/schemas/NonBlankText'
-        possibleEvent:
+        immediateEffect: { type: [string, 'null'] }
+        userOrProductImpact:
           $ref: '#/components/schemas/NonBlankText'
-        productConsequences:
-          $ref: '#/components/schemas/NonBlankText'
+        loss: { type: [string, 'null'] }
         likelihood:
           $ref: '#/components/schemas/ScoreInput'
         impact:
@@ -1877,9 +1997,10 @@ components:
       additionalProperties: false
       properties:
         title: { type: [string, 'null'] }
-        cause: { type: [string, 'null'] }
-        possibleEvent: { type: [string, 'null'] }
-        productConsequences: { type: [string, 'null'] }
+        trigger: { type: [string, 'null'], description: Если… }
+        immediateEffect: { type: [string, 'null'], description: То… }
+        userOrProductImpact: { type: [string, 'null'], description: В результате… }
+        loss: { type: [string, 'null'], description: Тогда… }
         likelihood: { type: [integer, 'null'], minimum: 1, maximum: 10 }
         impact: { type: [integer, 'null'], minimum: 1, maximum: 10 }
         decisionNote: { type: [string, 'null'] }
@@ -1953,6 +2074,32 @@ components:
         comment:
           $ref: '#/components/schemas/NonBlankText'
           description: Обязателен для return и unblock. Для остальных действий необязателен.
+        reviewEdits:
+          $ref: '#/components/schemas/RiskProposalReviewEdits'
+          description: Допускается для approve первого предложения в IN_REVIEW.
+    RiskProposalReviewEdits:
+      type: object
+      additionalProperties: false
+      description: Пропущенные поля сохраняют текущие значения. Null очищает immediateEffect и loss.
+      properties:
+        title:
+          $ref: '#/components/schemas/NonBlankText'
+        trigger:
+          $ref: '#/components/schemas/NonBlankText'
+          description: Если…
+        immediateEffect: { type: [string, 'null'], description: То… }
+        userOrProductImpact:
+          $ref: '#/components/schemas/NonBlankText'
+          description: В результате…
+        loss: { type: [string, 'null'], description: Тогда… }
+        likelihood:
+          $ref: '#/components/schemas/ScoreInput'
+        impact:
+          $ref: '#/components/schemas/ScoreInput'
+    RiskProposalReviewFields:
+      allOf:
+        - $ref: '#/components/schemas/RiskProposalReviewEdits'
+      required: [title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact]
     ProposalIdentity:
       type: object
       required: [riskId, versionId, revision, status]
@@ -1984,6 +2131,13 @@ components:
     RiskProposalDetails:
       allOf:
         - $ref: '#/components/schemas/ProposalIdentity'
+        - if:
+            required: [reviewFields]
+          then:
+            properties:
+              kind: { const: FIRST }
+              status: { const: IN_REVIEW }
+              latestSubmission: { type: 'null' }
       required: [kind, author, events, latestSubmission, comparison]
       properties:
         kind:
@@ -1994,6 +2148,9 @@ components:
         editableFields:
           $ref: '#/components/schemas/ProposalFields'
           description: Только для автора в DRAFT и RETURNED, включая groupId для первого предложения.
+        reviewFields:
+          $ref: '#/components/schemas/RiskProposalReviewFields'
+          description: Текущие поля версии. Только для ревьюера при kind FIRST, статусе IN_REVIEW и latestSubmission со значением null.
         responseDraft:
           $ref: '#/components/schemas/ProposalResponseDraft'
           description: Только для автора в RETURNED. Null означает, что ответ не сохранён.
@@ -2085,7 +2242,10 @@ components:
           $ref: '#/components/schemas/RiskEventId'
         fields:
           type: array
-          description: Одно различие на изменившееся поле. Группа сравнивается по ID, значения содержат имена из снимков.
+          description: |
+            Одно различие на изменившееся поле. Отсутствующий текст immediateEffect
+            или loss в различии представлен как null. Группа сравнивается по ID,
+            значения содержат имена из снимков.
           items:
             $ref: '#/components/schemas/ProposalFieldChange'
         addedOccurrences:
@@ -2115,7 +2275,7 @@ components:
       properties:
         field:
           type: string
-          enum: [title, cause, possibleEvent, productConsequences, likelihood, impact, decisionNote, trackerUrl, group, riskState, closureReason]
+          enum: [title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact, decisionNote, trackerUrl, group, riskState, closureReason]
         before:
           $ref: '#/components/schemas/ProposalFieldValue'
         after:
@@ -2154,7 +2314,7 @@ components:
     ProposalFields:
       allOf:
         - $ref: '#/components/schemas/DraftFields'
-      required: [title, cause, possibleEvent, productConsequences, likelihood, impact, decisionNote, trackerUrl, riskState, closureReason]
+      required: [title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact, decisionNote, trackerUrl, riskState, closureReason]
     ProposalList:
       type: object
       additionalProperties: false
@@ -2273,18 +2433,18 @@ components:
         criticalImpact: { type: boolean, description: true при влиянии 9 или 10. }
     PublishedSnapshotFields:
       type: object
-      required: [versionId, title, cause, possibleEvent, productConsequences, likelihood, impact, priority, riskState]
+      required: [versionId, title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact, priority, riskState]
       properties:
         versionId:
           $ref: '#/components/schemas/Id'
         title:
           $ref: '#/components/schemas/NonBlankText'
-        cause:
+        trigger:
           $ref: '#/components/schemas/NonBlankText'
-        possibleEvent:
+        immediateEffect: { type: [string, 'null'] }
+        userOrProductImpact:
           $ref: '#/components/schemas/NonBlankText'
-        productConsequences:
-          $ref: '#/components/schemas/NonBlankText'
+        loss: { type: [string, 'null'] }
         likelihood:
           $ref: '#/components/schemas/ScoreInput'
         impact:
@@ -2361,7 +2521,7 @@ components:
       properties:
         field:
           type: string
-          enum: [title, cause, possibleEvent, productConsequences, likelihood, impact, decisionNote, trackerUrl, manualReviewDate]
+          enum: [title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact, decisionNote, trackerUrl, manualReviewDate]
         previousValue:
           type: [string, integer, 'null']
         newValue:
@@ -2369,7 +2529,7 @@ components:
       allOf:
         - if:
             properties:
-              field: { enum: [title, cause, possibleEvent, productConsequences] }
+              field: { enum: [title, trigger, userOrProductImpact] }
           then:
             properties:
               previousValue:
@@ -2387,7 +2547,7 @@ components:
                 $ref: '#/components/schemas/ScoreInput'
         - if:
             properties:
-              field: { const: decisionNote }
+              field: { enum: [immediateEffect, loss, decisionNote] }
           then:
             properties:
               previousValue: { type: [string, 'null'] }

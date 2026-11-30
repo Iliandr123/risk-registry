@@ -16,10 +16,12 @@ export function CommentAction({ label, disabled, onSubmit }: {
 import { useState, type FormEvent } from "react";
 import {
   ApiError, errorMessage, type Account, type Api, type CompletionFields, type DraftAction, type Fields,
-  type ProposalDetails, type ProposalOccurrenceSet, type ProposalSubmission, type RiskGroup, type RiskOccurrence,
+  type ProposalDetails, type ProposalOccurrenceSet, type ProposalSubmission, type ReviewEdits, type RiskGroup, type RiskOccurrence,
 } from "./api";
 import type { Selection } from "./read-card";
-import { CompletionEditor, FieldDetails, FieldEditor, proposalStatuses, riskStates } from "./risk-fields";
+import {
+  CompletionEditor, FieldDetails, FieldEditor, proposalStatuses, ReviewableFieldsEditor, riskStates, type ReviewableFields,
+} from "./risk-fields";
 import { publishedFieldLabels, publishedValue } from "./published-editor";
 import { GroupSelect, noGroup } from "./risk-groups";
 import { useRiskFormErrors } from "./risk-form";
@@ -50,12 +52,14 @@ export function ProposalCard({ api, account, proposal, publishedTitle, disabled,
   onReload: () => void; canUnblock: boolean;
 }) {
   const [fields, setFields] = useState(proposal.editableFields);
+  const [reviewInput, setReviewInput] = useState<ReviewableFields | null>(null);
   const [reply, setReply] = useState(proposal.responseDraft ?? "");
   const [pending, setPending] = useState<ProposalSubmission | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
+  const [approvalUncertain, setApprovalUncertain] = useState(false);
   const [needsCases, setNeedsCases] = useState(false);
   const { riskId, versionId, status, kind, author, latestSubmission, events } = proposal;
   const isAuthor = author.id === account.id;
@@ -63,6 +67,11 @@ export function ProposalCard({ api, account, proposal, publishedTitle, disabled,
   const reviewable = account.isReviewer && status === "IN_REVIEW";
   const open = status === "DRAFT" || status === "RETURNED" || status === "IN_REVIEW";
   const first = kind === "FIRST";
+  const sentFields = latestSubmission?.fields;
+  const reviewSource = account.active && reviewable && first
+    ? (sentFields && "title" in sentFields ? sentFields : proposal.reviewFields) : undefined;
+  const reviewChanged = reviewInput && Object.entries(reviewInput)
+    .some(([key, value]) => value !== reviewSource?.[key as keyof ReviewableFields]);
   const locked = disabled || busy || conflict || confirmed;
   const { form, errors, setErrors, validate } = useRiskFormErrors(locked || !!pending);
   const visibleFields = fields ?? latestSubmission?.fields;
@@ -74,7 +83,9 @@ export function ProposalCard({ api, account, proposal, publishedTitle, disabled,
   const replyDraft = status === "RETURNED" ? (reply.trim() ? reply : null) : undefined;
   const changed = fields && Object.entries(fields).some(([key, value]) => value !== proposal.editableFields?.[key as keyof Fields]);
   const replyChanged = status === "RETURNED" && reply !== (proposal.responseDraft ?? "");
-  useUnsavedChanges(!confirmed && editable && (!!changed || replyChanged || !!pending));
+  useUnsavedChanges(!confirmed && (
+    (editable && (!!changed || replyChanged || !!pending)) || !!reviewChanged
+  ));
 
   async function run(operation: () => Promise<void>) {
     setBusy(true);
@@ -82,10 +93,16 @@ export function ProposalCard({ api, account, proposal, publishedTitle, disabled,
     try {
       await operation();
     } catch (error) {
-      setError(errorMessage(error));
+      if (reviewInput && (!(error instanceof ApiError) || error.status >= 500)) {
+        setApprovalUncertain(true);
+        setError("Результат утверждения неизвестен. Обновите карточку, чтобы проверить статус предложения.");
+      } else {
+        setError(errorMessage(error));
+      }
       if (error instanceof ApiError) {
         setErrors(error.fieldErrors);
-        if (error.status === 404 || error.code === "RISK_CONFLICT" || error.code === "PROPOSAL_REVISION_CONFLICT") {
+        if (error.status === 404 || (reviewInput && error.status === 409) ||
+          error.code === "RISK_CONFLICT" || error.code === "PROPOSAL_REVISION_CONFLICT") {
           setConflict(true);
         }
       }
@@ -94,10 +111,29 @@ export function ProposalCard({ api, account, proposal, publishedTitle, disabled,
     }
   }
 
-  async function act(action: Exclude<DraftAction, "submit">, comment?: string) {
-    await api.act(riskId, proposal, action, comment);
+  async function act(action: Exclude<DraftAction, "submit">, comment?: string, reviewEdits?: ReviewEdits) {
+    await api.act(riskId, proposal, action, comment, reviewEdits);
     setConfirmed(true);
     onUpdate(action === "approve" ? { riskId } : { riskId, versionId }, actionMessages[action]);
+  }
+
+  function approveWithEdits(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (locked || !reviewInput || !reviewSource) return;
+    setError("");
+    onNotice("");
+    if (!validate(true)) return;
+    const { title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact } = reviewInput;
+    const reviewEdits: ReviewEdits = {
+      title: title !== reviewSource.title ? title ?? undefined : undefined,
+      trigger: trigger !== reviewSource.trigger ? trigger ?? undefined : undefined,
+      immediateEffect: immediateEffect !== reviewSource.immediateEffect ? immediateEffect : undefined,
+      userOrProductImpact: userOrProductImpact !== reviewSource.userOrProductImpact ? userOrProductImpact ?? undefined : undefined,
+      loss: loss !== reviewSource.loss ? loss : undefined,
+      likelihood: likelihood !== reviewSource.likelihood ? likelihood ?? undefined : undefined,
+      impact: impact !== reviewSource.impact ? impact ?? undefined : undefined,
+    };
+    void run(() => act("approve", undefined, reviewEdits));
   }
 
   async function refreshCases() {
@@ -171,7 +207,20 @@ export function ProposalCard({ api, account, proposal, publishedTitle, disabled,
     {lastComment?.comment && lastComment !== lastReturn && <p className="notice">
       <strong>{eventLabels[lastComment.action]}</strong><br />{lastComment.comment}
     </p>}
-    {editable && fields ? <form ref={form} noValidate onSubmit={save}>
+    {reviewInput ? <form ref={form} noValidate onSubmit={approveWithEdits}>
+      <fieldset className="stack" disabled={locked}>
+        <ReviewableFieldsEditor fields={reviewInput} setFields={setReviewInput} requireComplete errors={errors} />
+        <div className="actions">
+          <button className="primary">Утвердить с правками</button>
+          <button type="button" onClick={() => {
+            setReviewInput(null);
+            setErrors({});
+            setError("");
+            setApprovalUncertain(false);
+          }}>Отмена</button>
+        </div>
+      </fieldset>
+    </form> : editable && fields ? <form ref={form} noValidate onSubmit={save}>
       <fieldset className="stack" disabled={locked || !!pending}>
         {status === "RETURNED" && <label>Ответ на замечание<textarea rows={3} value={reply}
           onChange={(event) => setReply(event.target.value)} aria-describedby="proposal-reply-help" />
@@ -200,18 +249,21 @@ export function ProposalCard({ api, account, proposal, publishedTitle, disabled,
       Повторить отправку
     </button>}
     {needsCases && !conflict && <button disabled={locked} onClick={() => run(refreshCases)}>Загрузить актуальные случаи</button>}
-    {conflict && <button onClick={onReload}>Обновить карточку</button>}
-    <div className="actions">
-      {reviewable && <button className="primary" disabled={locked} onClick={() => run(() => act("approve"))}>Утвердить</button>}
-      {isAuthor && open && <button disabled={locked || !!pending} onClick={() => {
-        if (window.confirm("Отозвать предложение?")) void run(() => act("withdraw"));
-      }}>Отозвать предложение</button>}
-    </div>
-    {reviewable && <CommentAction label="Вернуть автору" disabled={locked} onSubmit={(comment) => run(() => act("return", comment))} />}
-    {canUnblock && open && <CommentAction label="Снять блокировку правки" disabled={locked}
-      onSubmit={(comment) => run(() => act("unblock", comment))} />}
-    {account.isReviewer && first && (status === "IN_REVIEW" || status === "RETURNED") &&
-      <CommentAction label="Закрыть предложение" disabled={locked || !!pending} onSubmit={(comment) => run(() => act("unblock", comment))} />}
+    {(conflict || approvalUncertain) && <button disabled={busy || confirmed} onClick={onReload}>Обновить карточку</button>}
+    {!reviewInput && <>
+      <div className="actions">
+        {reviewable && <button className="primary" disabled={locked} onClick={() => run(() => act("approve"))}>Утвердить</button>}
+        {reviewSource && <button disabled={locked} onClick={() => setReviewInput(reviewSource)}>Внести правки</button>}
+        {isAuthor && open && <button disabled={locked || !!pending} onClick={() => {
+          if (window.confirm("Отозвать предложение?")) void run(() => act("withdraw"));
+        }}>Отозвать предложение</button>}
+      </div>
+      {reviewable && <CommentAction label="Вернуть автору" disabled={locked} onSubmit={(comment) => run(() => act("return", comment))} />}
+      {canUnblock && open && <CommentAction label="Снять блокировку правки" disabled={locked}
+        onSubmit={(comment) => run(() => act("unblock", comment))} />}
+      {account.isReviewer && first && (status === "IN_REVIEW" || status === "RETURNED") &&
+        <CommentAction label="Закрыть предложение" disabled={locked || !!pending} onSubmit={(comment) => run(() => act("unblock", comment))} />}
+    </>}
   </section>;
 }
 

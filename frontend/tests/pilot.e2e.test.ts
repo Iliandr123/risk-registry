@@ -68,7 +68,7 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     const admin = await browser.newPage({ viewport: { width: 1400, height: 950 } });
     const authorContext = await browser.newContext();
     const author = await authorContext.newPage();
-    const reviewer = await browser.newPage();
+    const reviewer = await browser.newPage({ viewport: { width: 1400, height: 950 } });
     const stale = await browser.newPage();
     const suffix = randomUUID().slice(0, 8);
     const authorName = `Автор ${suffix}`;
@@ -78,6 +78,7 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     const password = `Pilot local password ${suffix}!`;
     const title = `Задержка регистрации ${suffix}`;
     const note = "Проверить очередь заявок и вернуться к оценке 15 декабря.";
+    const trackerUrl = "https://example.com/issues/registration";
 
     await signIn(admin, adminLogin, adminPassword);
     if (process.env.PILOT_NEW_ADMIN_PASSWORD) {
@@ -117,15 +118,16 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     const privateHistory = await reviewer.request.get(`${base}/api/risks/${riskId}/history`);
     assert.equal(privateHistory.status(), 404);
     await button(author, "Отправить на ревью").click();
-    const invalidCause = author.locator('textarea[name="cause"][aria-invalid="true"]:focus');
+    const invalidCause = author.locator('textarea[name="trigger"][aria-invalid="true"]:focus');
     await invalidCause.waitFor();
     assert.equal(await invalidCause.getAttribute("aria-describedby") !== null, true);
-    await author.getByLabel("Причина *", { exact: true }).fill("Ручная сортировка заявок.");
-    await author.getByLabel("Возможное событие *", { exact: true }).fill("Очередь заявок растёт.");
-    await author.getByLabel("Последствия для продукта *", { exact: true }).fill("Пользователи поздно получают доступ.");
+    await author.getByLabel("Если… *", { exact: true }).fill("Ручная сортировка заявок.");
+    await author.getByLabel("То…", { exact: true }).fill("Очередь заявок растёт.");
+    await author.getByLabel("В результате… *", { exact: true }).fill("Пользователи поздно получают доступ.");
     await author.getByLabel("Вероятность *", { exact: true }).fill("2");
     await author.getByLabel("Влияние *", { exact: true }).fill("9");
     await author.getByLabel("Решение и меры", { exact: true }).fill(note);
+    await author.getByLabel("Ссылка на трекер", { exact: true }).fill(trackerUrl);
     await text(author, "18 · Низкий").waitFor();
     await text(author, "Критические последствия").waitFor();
     await button(author, "Отправить на ревью").click();
@@ -192,18 +194,27 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     const secondReply = "Приложен случай из очереди.";
     const example = "Обработка заявки заняла три дня.";
     await response.fill(secondReply);
+    const caseSetPath = `${base}/api/risks/${riskId}/proposals/${versionId}/occurrences`;
+    const beforeCaseSet = await (await author.request.get(caseSetPath)).json();
     const otherTab = await authorContext.newPage();
     await otherTab.goto(authorUrl);
     await tab(otherTab, "Случаи проявления");
     await button(otherTab, "Добавить случай").click();
     await otherTab.getByLabel("Описание случая").fill(example);
+    const caseSaved = otherTab.waitForResponse((response) =>
+      response.url() === caseSetPath && response.request().method() === "POST");
     await button(otherTab, "Сохранить случай").click();
+    assert.equal((await caseSaved).status(), 201);
     await text(otherTab, example).waitFor();
+    const afterCaseSet = await (await author.request.get(caseSetPath)).json();
+    assert.equal(afterCaseSet.occurrenceSetRevision, beforeCaseSet.occurrenceSetRevision + 1);
     await otherTab.close();
     const caseConflict = author.waitForResponse((response) => response.url() === submissions && response.request().method() === "POST");
     await button(author, "Отправить на ревью").click();
     const conflictResponse = await caseConflict;
-    assert.equal(conflictResponse.status(), 409);
+    assert.equal(conflictResponse.status(), 409,
+      `Submitted cases revision ${conflictResponse.request().postDataJSON().expectedOccurrenceSetRevision}, ` +
+      `before update ${beforeCaseSet.occurrenceSetRevision}, after update ${afterCaseSet.occurrenceSetRevision}`);
     assert.equal((await conflictResponse.json()).code, "OCCURRENCE_SET_REVISION_CONFLICT");
     await text(author.getByRole("tabpanel", { name: "Случаи проявления" }), example).waitFor();
     await tab(author, "Карточка");
@@ -233,14 +244,57 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await tab(reviewer, "Карточка");
     await returnAgain("Укажите срок в самом предложении.");
 
-    await author.getByLabel("Возможное событие *", { exact: true }).fill("Очередь заявок превышает два дня.");
+    await author.getByLabel("То…", { exact: true }).fill("Очередь заявок превышает два дня.");
     await button(author, "Отправить на ревью").click();
     await text(author, "Предложение отправлено на ревью.").waitFor();
     await openListedRisk(reviewer, "На ревью", title);
     await text(reviewCard, "До · Очередь заявок растёт.").waitFor();
     await text(reviewCard, "После · Очередь заявок превышает два дня.").waitFor();
-    await button(reviewer, "Утвердить").click();
+    const revisedTrigger = "Заявки на регистрацию сортируются вручную в часы пик.";
+    const revisedLoss = "Команда поддержки тратит время на повторные обращения.";
+    await button(reviewer, "Внести правки").click();
+    const reviewForm = reviewCard.locator("form").filter({ has: button(reviewer, "Утвердить с правками") });
+    assert.equal(await reviewForm.getByLabel("Название *", { exact: true }).inputValue(), title);
+    assert.equal(await reviewForm.getByLabel("То…", { exact: true }).inputValue(), "Очередь заявок превышает два дня.");
+    await reviewForm.getByLabel("Если… *", { exact: true }).fill(revisedTrigger);
+    await reviewForm.getByLabel("Тогда…", { exact: true }).fill(revisedLoss);
+    await reviewForm.getByLabel("Влияние *", { exact: true }).fill("8");
+    await text(reviewForm, "16 · Низкий").waitFor();
+    if (process.env.PILOT_REVIEW_EDITS_SCREENSHOT) {
+      await reviewer.screenshot({ path: process.env.PILOT_REVIEW_EDITS_SCREENSHOT, fullPage: true });
+    }
+    await button(reviewForm, "Утвердить с правками").click();
     await text(reviewer, "Версия утверждена.").waitFor();
+    await text(reviewer, "Опубликованная версия").waitFor();
+    await text(reviewCard, revisedTrigger).waitFor();
+
+    assert.equal(await link(author, "На ревью").count(), 0);
+    await openListedRisk(author, "Активные риски", title);
+    const publishedCard = author.getByRole("tabpanel", { name: "Карточка" });
+    await text(publishedCard, "Опубликованная версия").waitFor();
+    await publishedCard.getByRole("heading", { name: title, exact: true }).waitFor();
+    await text(publishedCard, authorName).waitFor();
+    await text(publishedCard, revisedTrigger).waitFor();
+    await text(publishedCard, revisedLoss).waitFor();
+    await text(publishedCard, "16 · Низкий").waitFor();
+    await text(publishedCard, note).waitFor();
+    await link(publishedCard, trackerUrl).waitFor();
+    await tab(author, "Случаи проявления");
+    await text(author.getByRole("region", { name: "Случаи проявления риска" }), example).waitFor();
+
+    await author.goto(authorUrl);
+    const sentCard = author.getByRole("tabpanel", { name: "Карточка" });
+    await text(sentCard, "Статус · Утверждено").waitFor();
+    await text(sentCard, "Ручная сортировка заявок.").waitFor();
+    await text(sentCard, "18 · Низкий").waitFor();
+    await text(sentCard, "До · Очередь заявок растёт.").waitFor();
+    await text(sentCard, "После · Очередь заявок превышает два дня.").waitFor();
+    await tab(author, "История");
+    const approval = author.getByRole("tabpanel", { name: "История" }).locator("li")
+      .filter({ has: text(author, "Утверждено") });
+    assert.equal(await approval.count(), 1);
+    await approval.getByText(`${reviewerName} ·`, { exact: false }).waitFor();
+
     await reviewer.reload();
     await text(reviewer, "Не назначен").waitFor();
     await button(reviewer, "Назначить ответственного").click();

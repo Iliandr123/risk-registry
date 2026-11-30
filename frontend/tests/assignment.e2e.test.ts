@@ -87,9 +87,9 @@ test("API опубликованного риска: назначение, ис�
   const candidate = await addMember("candidate");
   const fields = {
     title: `Назначение ${suffix}`,
-    cause: "Ручная сортировка",
-    possibleEvent: "Очередь растёт",
-    productConsequences: "Заявки обрабатываются позже",
+    trigger: "Ручная сортировка",
+    immediateEffect: "Очередь растёт",
+    userOrProductImpact: "Заявки обрабатываются позже",
     likelihood: 4,
     impact: 5,
   };
@@ -260,8 +260,8 @@ test("API опубликованных полей: права, история, �
   const reviewer = await member("reviewer", true);
   const teammate = await member("teammate");
   const fields = {
-    title: `Редактирование ${suffix}`, cause: "Ручные операции", possibleEvent: "Очередь растёт",
-    productConsequences: "Клиент ждёт", likelihood: 3, impact: 5, decisionNote: "Уточнить меры",
+    title: `Редактирование ${suffix}`, trigger: "Ручные операции", immediateEffect: "Очередь растёт",
+    userOrProductImpact: "Клиент ждёт", likelihood: 3, impact: 5, decisionNote: "Уточнить меры",
     trackerUrl: "https://example.test/risks/42",
   };
   const draft = await read<Proposal>(await owner.send("/risks", "POST", fields), 201);
@@ -294,7 +294,7 @@ test("API опубликованных полей: права, история, �
   await error(await patch(owner, first.snapshot.versionId, {}), 403, "FORBIDDEN");
   await error(await patch(teammate, first.snapshot.versionId, {}), 403, "FORBIDDEN");
   await error(await patch(admin, first.snapshot.versionId, {}, false), 403, "CSRF_REJECTED");
-  for (const invalid of [{ title: "   " }, { cause: null }, { likelihood: 0 }, { impact: 3.5 },
+  for (const invalid of [{ title: "   " }, { trigger: null }, { likelihood: 0 }, { impact: 3.5 },
     { likelihood: 11 }, { trackerUrl: "/relative" }, { riskState: "REMOVED" }, null]) {
     await error(await patch(reviewer, first.snapshot.versionId, invalid), 400, "INVALID_REQUEST");
   }
@@ -333,7 +333,7 @@ test("API опубликованных полей: права, история, �
   const removed = await read<Published>(await admin.send(`${path}/assignment`, "PATCH", {
     assigneeId: null, expectedAssignmentRevision: assigned.assignmentRevision,
   }), 200);
-  await error(await patch(owner, revised.snapshot.versionId, { cause: "Больше не ответственный" }), 403, "FORBIDDEN");
+  await error(await patch(owner, revised.snapshot.versionId, { trigger: "Больше не ответственный" }), 403, "FORBIDDEN");
   const start = (await history()).events.length;
   const [won, stale] = (await Promise.all([
     patch(admin, removed.snapshot.versionId, { impact: 9 }),
@@ -349,7 +349,7 @@ test("API опубликованных полей: права, история, �
   const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 4, 0)).getUTCDate();
   const due = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 3, Math.min(lastDay, date.getUTCDate())));
   assert.equal(reassessed.assessment.reviewDueDate, due.toISOString().slice(0, 10));
-  await result(await patch(admin, reassessed.snapshot.versionId, { cause: "Автоматизация" }));
+  await result(await patch(admin, reassessed.snapshot.versionId, { trigger: "Автоматизация" }));
 
   const current = await card();
   const confirm = (actor: typeof owner, expectedPublishedVersionId: string) =>
@@ -372,7 +372,7 @@ test("API опубликованных полей: права, история, �
   assert.equal((await reviewer.send(`${path}/draft/approve`, "POST", revision(queued))).status, 200);
   const archived = await card();
   const archivedHistory = await history();
-  await error(await patch(admin, archived.snapshot.versionId, { cause: "Архив" }), 409, "RISK_CONFLICT");
+  await error(await patch(admin, archived.snapshot.versionId, { trigger: "Архив" }), 409, "RISK_CONFLICT");
   assert.deepEqual(await card(), archived);
   assert.deepEqual(await history(), archivedHistory);
 });
@@ -391,8 +391,8 @@ test("API ручной даты пересмотра: сроки, история
   const reviewer = await member("reviewer", true);
   const teammate = await member("teammate");
   const draft = await read<Proposal>(await owner.send("/risks", "POST", {
-    title: `Пересмотр ${suffix}`, cause: "Ручные операции", possibleEvent: "Очередь растёт",
-    productConsequences: "Клиент ждёт", likelihood: 3, impact: 5,
+    title: `Пересмотр ${suffix}`, trigger: "Ручные операции", immediateEffect: "Очередь растёт",
+    userOrProductImpact: "Клиент ждёт", likelihood: 3, impact: 5,
   }), 201);
   const path = `/risks/${draft.riskId}`;
   const revision = ({ versionId, revision }: Proposal) => ({ versionId, expectedRevision: revision });

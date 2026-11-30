@@ -27,6 +27,9 @@ docker compose -p pilot-e2e -f compose.yaml run --rm backend bootstrap-admin ope
 npm run test:e2e
 ```
 
+Чтобы сохранить снимок формы перед утверждением с правками, задайте
+`PILOT_REVIEW_EDITS_SCREENSHOT` с путём к PNG-файлу.
+
 Серверные сценарии можно запустить отдельно командами `npm run test:e2e:assignment`,
 `npm run test:e2e:occurrences` и `npm run test:e2e:groups`.
 Для прямого подключения к Spring Boot задайте `PILOT_API_URL` и укажите действующий
@@ -34,6 +37,20 @@ npm run test:e2e
 Для проверки просроченных дат пересмотра задайте `PILOT_E2E_COMPOSE_PROJECT` с именем
 отдельного тестового проекта Compose, например `pilot-e2e`. Тест сдвигает даты
 созданного им риска в PostgreSQL и проверяет результат через API.
+С этой же переменной тест MCP-токенов проверяет хранение хеша, параллельный
+перевыпуск, истечение срока и удаление токена при отключении и сбросе пароля.
+
+Для проверки транспорта `/mcp` поднимите отдельный стенд с обоими файлами
+Compose (`-f compose.yaml -f compose.override.yaml`), чтобы опубликовать порт
+Spring Boot на loopback. При необходимости задайте свободные `LOCAL_DB_PORT`
+и `LOCAL_API_PORT`. Укажите прямой адрес Spring Boot в `PILOT_API_URL` и имя
+того же стенда в `PILOT_E2E_COMPOSE_PROJECT`. Эти параметры включают проверку
+подключения и отказов, в том числе в открытой MCP-сессии после истечения
+токена. Прямое подключение также включает проверку справочника, пагинации
+и приватности MCP-выборок. Если на стенде задан `RISK_REGISTER_PUBLIC_URL`,
+укажите тот же адрес в `PILOT_MCP_PUBLIC_URL` для проверки ссылок.
+Для отдельного прогона выполните
+`node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/mcp-token.e2e.test.ts`.
 
 Для проверки сохранности ручной даты и истории после перезапуска задайте также
 `PILOT_E2E_RESTART_PROJECT` с именем отдельного тестового проекта Compose. В середине браузерного
@@ -41,6 +58,19 @@ npm run test:e2e
 `PILOT_PORT` при запуске стенда, оставьте то же значение в окружении теста.
 
 Для остановки выполните из корня `docker compose -p pilot-e2e -f compose.yaml down`. Том с тестовыми записями сохраняется.
+
+### Миграция цепочки описания
+
+На отдельной базе запустите API версии до миграции `010-risk-description-chain`.
+Из `frontend/` задайте `PILOT_API_URL`, `PILOT_ADMIN_LOGIN` и `PILOT_ADMIN_PASSWORD` для этого стенда.
+Если пароль временный, задайте также `PILOT_NEW_ADMIN_PASSWORD` для первого запуска.
+Чтобы создать карточки и зафиксировать ответы старого API, выполните
+`node tests/risk-description-migration.mjs seed ../backend/build/description-migration.json`.
+Затем запустите новый API на той же базе, укажите действующий пароль в
+`PILOT_ADMIN_PASSWORD` и выполните
+`node tests/risk-description-migration.mjs verify ../backend/build/description-migration.json`.
+Проверка сравнивает данные и права после переноса, затем возвращает, повторно
+отправляет и утверждает предложение, которое было на ревью до миграции.
 
 ## Ручная приёмка учебного прототипа
 

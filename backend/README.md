@@ -88,6 +88,7 @@ sh ./gradlew build
 | `SPRING_DATASOURCE_USERNAME` | Пользователь PostgreSQL с правами на миграции и операции приложения |
 | `SPRING_DATASOURCE_PASSWORD` | Пароль пользователя PostgreSQL |
 | `RISK_REGISTER_TEAM_TIME_ZONE` | Часовой пояс команды для даты оценки и срока пересмотра, например `Asia/Yekaterinburg`. По умолчанию `UTC` |
+| `RISK_REGISTER_PUBLIC_URL` | Публичный HTTPS-адрес веб-реестра для ссылок в ответах MCP, например `https://risks.example.com/`. По умолчанию `https://localhost:3000/`. Для Compose задайте адрес в корневом `.env`. |
 
 На пустой базе выполните команду из приватного терминала. Она применит миграции, создаст первого администратора и один раз напечатает временный пароль для личной передачи.
 

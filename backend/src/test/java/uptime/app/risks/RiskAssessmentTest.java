@@ -33,7 +33,7 @@ class RiskAssessmentTest {
     }
 
     private static DraftFields fields(int likelihood, int impact, String note) {
-        return new DraftFields("Риск", "Причина", "Событие", "Последствия",
+        return new DraftFields("Риск", "Причина", "Событие", "Последствия", null,
                 likelihood, impact, note, null, RiskState.ACTIVE, null);
     }
 }

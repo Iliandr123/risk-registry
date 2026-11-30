@@ -89,6 +89,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/me/mcp-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Прочитать состояние персонального MCP-токена
+         * @description Доступно владельцу с рабочей веб-сессией. Ответ содержит только состояние и срок действия.
+         */
+        get: operations["getMcpTokenStatus"];
+        put?: never;
+        /**
+         * Выпустить или заменить персональный MCP-токен
+         * @description Выпустить токен текущему участнику на 30 дней с момента выпуска.
+         *     Замена атомарна и сразу прекращает действие предыдущего токена.
+         *     Секрет возвращается однократно в этом ответе и не записывается в журналы.
+         *     Каждый успешный POST выпускает новый токен.
+         */
+        post: operations["issueMcpToken"];
+        /**
+         * Отозвать персональный MCP-токен
+         * @description Отзыв сразу прекращает доступ с текущим токеном. При отсутствии токена
+         *     повторный отзыв также успешен. Отключение аккаунта, изменение ролей,
+         *     смена или сброс пароля также отзывают токен. Восстановление доступа
+         *     к аккаунту не возобновляет действие отозванного токена.
+         */
+        delete: operations["revokeMcpToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/accounts": {
         parameters: {
             query?: never;
@@ -305,14 +339,15 @@ export interface paths {
          *     архивного риска, устаревшей опубликованной версии или несовпадения
          *     expectedManualReviewDate с текущей ручной датой возвращается 409 RISK_CONFLICT.
          *
-         *     Пропущенные поля сохраняют текущие значения. Null очищает заметку или
-         *     ссылку. Если manualReviewDate пропущено, ручная дата сохраняется. Null
+         *     Пропущенные поля сохраняют текущие значения. Null очищает immediateEffect,
+         *     loss, заметку или ссылку. Если manualReviewDate пропущено, ручная дата сохраняется. Null
          *     возвращает автоматический срок. При передаче manualReviewDate нужно передать
          *     expectedManualReviewDate из исходной карточки, включая null. Новая ручная
          *     дата должна быть корректной календарной датой в формате YYYY-MM-DD и быть
          *     не раньше текущего дня команды. Уже сохранённую просроченную дату можно
          *     оставить. Недопустимый запрос даёт 400 без сохранения изменений.
-         *     Сервер проверяет всю карточку после применения полей.
+         *     Сервер проверяет всю карточку после применения полей. Обязательны название,
+         *     trigger, userOrProductImpact и обе оценки.
          *     При актуальных исходных данных и совпадении значений возвращается текущая карточка
          *     без новой версии и события. Изменение сразу публикуется и создаёт одно
          *     событие FIELDS_UPDATED, в том числе при изменении только ручной даты.
@@ -567,12 +602,16 @@ export interface paths {
          * @description - submit — отправка ранее сохранённых полей для существующих клиентов.
          *       Для атомарной отправки с проверкой состава случаев и подтверждением
          *       результата предназначен submitRiskProposal. Автор отправляет DRAFT или
-         *       RETURNED. Для первого предложения обязательны название, причина,
-         *       возможное событие, последствия для продукта
-         *       и оценки. Для завершения обязательны REMOVED или MATERIALIZED и непустая
+         *       RETURNED. Для первого предложения обязательны название, trigger,
+         *       userOrProductImpact и оценки. Для завершения обязательны REMOVED или MATERIALIZED и непустая
          *       причина в closureReason.
          *     - return — ревьюер возвращает IN_REVIEW автору. Требуется непустой comment.
          *     - approve — ревьюер утверждает IN_REVIEW, включая собственное предложение.
+         *       Для первого предложения можно передать reviewEdits. Сервер применяет
+         *       правки, проверяет итоговые обязательные поля и оценки, затем публикует
+         *       риск в одной транзакции. Снимки отправок сохраняют исходные значения.
+         *       Без reviewEdits действует обычное утверждение первого предложения или
+         *       предложения о завершении. Пояснение для утверждения не требуется.
          *       Риск впервые публикуется без ответственного и с группой первого предложения.
          *       Событие первого утверждения содержит название группы или null. При
          *       утверждении завершения статус и причина применяются к последней
@@ -585,8 +624,13 @@ export interface paths {
          *       в статусе IN_REVIEW или RETURNED. Требуется непустой comment. Первый
          *       приватный черновик недоступен для этого действия.
          *
-         *     Устаревшее действие участника с правами на переданную версию возвращает 409
-         *     без изменений. Это относится и к одновременным отзыву и утверждению.
+         *     Для участника с правами на переданную версию устаревшая ревизия или
+         *     несовместимый с действием статус дают 409 RISK_CONFLICT без изменений.
+         *     Это относится и к одновременным отзыву и утверждению.
+         *     Недопустимая форма reviewEdits, неизвестные поля, недействительные значения,
+         *     передача reviewEdits для другого действия или для утверждения актуального
+         *     предложения о завершении дают 400 INVALID_REQUEST. Ошибки итогового
+         *     заполнения также дают 400 INVALID_REQUEST с fieldErrors по именам полей.
          */
         post: operations["actOnRiskDraft"];
         delete?: never;
@@ -616,6 +660,8 @@ export interface paths {
          *     Автор в DRAFT и RETURNED получает текущие поля. Ревьюер при возврате
          *     видит текущий статус и только последний снимок отправки. Если последняя
          *     отправка была до появления снимков, доступны статус и история.
+         *     Для видимого первого предложения в IN_REVIEW без снимка последней
+         *     отправки ревьюер также получает reviewFields из текущей версии.
          *     Приватный ответ до отправки видит только автор. Обсуждение, снимки и
          *     сравнение доступны по правам предложения, в том числе после публикации.
          *     Публичная карточка и общий список не включают эти данные.
@@ -646,8 +692,8 @@ export interface paths {
         /**
          * Атомарно сохранить и отправить предложение на ревью
          * @description Только автор DRAFT или RETURNED. Для первого предложения после применения
-         *     полей обязательны название, причина, возможное событие, последствия для
-         *     продукта и оценки. Для завершения обязательны REMOVED или MATERIALIZED и
+         *     полей обязательны название, trigger, userOrProductImpact и оценки.
+         *     Для завершения обязательны REMOVED или MATERIALIZED и
          *     непустая причина в closureReason. Поля и ответ используют правила
          *     сохранения черновика. Ответ при повторной отправке связывается с последним
          *     событием RETURN, после чего приватный черновик ответа очищается.
@@ -822,12 +868,31 @@ export interface components {
         Error: {
             code: string;
             message: string;
+            /** @description Ошибки по ключам запроса, включая trigger и userOrProductImpact при отсутствии обязательного текста. */
             fieldErrors?: {
                 [key: string]: string;
             };
         };
         CsrfToken: {
             token: string;
+        };
+        McpTokenStatus: {
+            /**
+             * @description ABSENT — токен не выпускался или отозван. EXPIRED — срок действия вышел.
+             * @enum {string}
+             */
+            status: "ABSENT" | "ACTIVE" | "EXPIRED";
+            /**
+             * Format: date-time
+             * @description Момент истечения в UTC. Для ABSENT возвращается null.
+             */
+            expiresAt: string | null;
+        };
+        IssuedMcpToken: {
+            /** @description Секрет для заголовка Authorization Bearer на MCP-маршруте. */
+            token: string;
+            /** Format: date-time */
+            expiresAt: string;
         };
         LoginRequest: {
             login: components["schemas"]["NonBlankText"];
@@ -963,11 +1028,13 @@ export interface components {
         RiskProposalOccurrenceWriteResult: {
             occurrence: components["schemas"]["RiskOccurrence"];
         } & components["schemas"]["RiskProposalOccurrenceSetVersion"];
+        /** @description Пропуск сохраняет поле. Null или пустой текст очищает immediateEffect и loss. */
         PublishedRiskPatchFields: {
             title?: components["schemas"]["NonBlankText"];
-            cause?: components["schemas"]["NonBlankText"];
-            possibleEvent?: components["schemas"]["NonBlankText"];
-            productConsequences?: components["schemas"]["NonBlankText"];
+            trigger?: components["schemas"]["NonBlankText"];
+            immediateEffect?: string | null;
+            userOrProductImpact?: components["schemas"]["NonBlankText"];
+            loss?: string | null;
             likelihood?: components["schemas"]["ScoreInput"];
             impact?: components["schemas"]["ScoreInput"];
             decisionNote?: string | null;
@@ -997,9 +1064,14 @@ export interface components {
         };
         DraftFields: {
             title?: string | null;
-            cause?: string | null;
-            possibleEvent?: string | null;
-            productConsequences?: string | null;
+            /** @description Если… */
+            trigger?: string | null;
+            /** @description То… */
+            immediateEffect?: string | null;
+            /** @description В результате… */
+            userOrProductImpact?: string | null;
+            /** @description Тогда… */
+            loss?: string | null;
             likelihood?: number | null;
             impact?: number | null;
             decisionNote?: string | null;
@@ -1046,7 +1118,24 @@ export interface components {
             expectedRevision: components["schemas"]["Revision"];
             /** @description Обязателен для return и unblock. Для остальных действий необязателен. */
             comment?: components["schemas"]["NonBlankText"];
+            /** @description Допускается для approve первого предложения в IN_REVIEW. */
+            reviewEdits?: components["schemas"]["RiskProposalReviewEdits"];
         };
+        /** @description Пропущенные поля сохраняют текущие значения. Null очищает immediateEffect и loss. */
+        RiskProposalReviewEdits: {
+            title?: components["schemas"]["NonBlankText"];
+            /** @description Если… */
+            trigger?: components["schemas"]["NonBlankText"];
+            /** @description То… */
+            immediateEffect?: string | null;
+            /** @description В результате… */
+            userOrProductImpact?: components["schemas"]["NonBlankText"];
+            /** @description Тогда… */
+            loss?: string | null;
+            likelihood?: components["schemas"]["ScoreInput"];
+            impact?: components["schemas"]["ScoreInput"];
+        };
+        RiskProposalReviewFields: WithRequired<components["schemas"]["RiskProposalReviewEdits"], "title" | "trigger" | "immediateEffect" | "userOrProductImpact" | "loss" | "likelihood" | "impact">;
         ProposalIdentity: {
             riskId: components["schemas"]["Id"];
             versionId: components["schemas"]["Id"];
@@ -1067,6 +1156,8 @@ export interface components {
             author: components["schemas"]["Participant"];
             /** @description Только для автора в DRAFT и RETURNED, включая groupId для первого предложения. */
             editableFields?: components["schemas"]["ProposalFields"];
+            /** @description Текущие поля версии. Только для ревьюера при kind FIRST, статусе IN_REVIEW и latestSubmission со значением null. */
+            reviewFields?: components["schemas"]["RiskProposalReviewFields"];
             /** @description Только для автора в RETURNED. Null означает, что ответ не сохранён. */
             responseDraft?: components["schemas"]["ProposalResponseDraft"];
             /** @description Доступные события этой версии в хронологическом порядке, включая замечания и отправленные ответы. */
@@ -1075,7 +1166,7 @@ export interface components {
             latestSubmission: components["schemas"]["RiskProposalSubmissionSnapshot"] | null;
             /** @description Null, если нет снимка хотя бы одной из двух последних отправок этой версии. */
             comparison: components["schemas"]["RiskProposalSubmissionComparison"] | null;
-        } & components["schemas"]["ProposalIdentity"];
+        } & (components["schemas"]["ProposalIdentity"] & unknown);
         ProposalReviewEvent: {
             id: components["schemas"]["RiskEventId"];
             actor: components["schemas"]["Participant"] | null;
@@ -1105,7 +1196,11 @@ export interface components {
         RiskProposalSubmissionComparison: {
             previousEventId: components["schemas"]["RiskEventId"];
             currentEventId: components["schemas"]["RiskEventId"];
-            /** @description Одно различие на изменившееся поле. Группа сравнивается по ID, значения содержат имена из снимков. */
+            /**
+             * @description Одно различие на изменившееся поле. Отсутствующий текст immediateEffect
+             *     или loss в различии представлен как null. Группа сравнивается по ID,
+             *     значения содержат имена из снимков.
+             */
             fields: components["schemas"]["ProposalFieldChange"][];
             addedOccurrences: components["schemas"]["RiskOccurrence"][];
             /** @description Случаи с тем же ID и изменившимся текстом или ссылкой. */
@@ -1117,7 +1212,7 @@ export interface components {
         };
         ProposalFieldChange: {
             /** @enum {string} */
-            field: "title" | "cause" | "possibleEvent" | "productConsequences" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "group" | "riskState" | "closureReason";
+            field: "title" | "trigger" | "immediateEffect" | "userOrProductImpact" | "loss" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "group" | "riskState" | "closureReason";
             before: components["schemas"]["ProposalFieldValue"];
             after: components["schemas"]["ProposalFieldValue"];
         };
@@ -1129,7 +1224,7 @@ export interface components {
             author: components["schemas"]["Participant"];
             fields: components["schemas"]["ProposalFields"];
         } & (components["schemas"]["ProposalIdentity"] & unknown);
-        ProposalFields: WithRequired<components["schemas"]["DraftFields"], "title" | "cause" | "possibleEvent" | "productConsequences" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "riskState" | "closureReason">;
+        ProposalFields: WithRequired<components["schemas"]["DraftFields"], "title" | "trigger" | "immediateEffect" | "userOrProductImpact" | "loss" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "riskState" | "closureReason">;
         ProposalList: {
             /** @constant */
             view: "mine";
@@ -1199,9 +1294,10 @@ export interface components {
         PublishedSnapshotFields: {
             versionId: components["schemas"]["Id"];
             title: components["schemas"]["NonBlankText"];
-            cause: components["schemas"]["NonBlankText"];
-            possibleEvent: components["schemas"]["NonBlankText"];
-            productConsequences: components["schemas"]["NonBlankText"];
+            trigger: components["schemas"]["NonBlankText"];
+            immediateEffect: string | null;
+            userOrProductImpact: components["schemas"]["NonBlankText"];
+            loss: string | null;
             likelihood: components["schemas"]["ScoreInput"];
             impact: components["schemas"]["ScoreInput"];
             priority: components["schemas"]["Priority"];
@@ -1232,7 +1328,7 @@ export interface components {
         };
         PublishedRiskFieldChange: {
             /** @enum {string} */
-            field: "title" | "cause" | "possibleEvent" | "productConsequences" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "manualReviewDate";
+            field: "title" | "trigger" | "immediateEffect" | "userOrProductImpact" | "loss" | "likelihood" | "impact" | "decisionNote" | "trackerUrl" | "manualReviewDate";
             previousValue: string | number | null;
             newValue: string | number | null;
         } & (unknown & unknown & unknown & unknown & unknown);
@@ -1322,9 +1418,10 @@ export interface components {
                 /**
                  * @example {
                  *       "code": "INVALID_REQUEST",
-                 *       "message": "Укажите вероятность целым числом от 1 до 10.",
+                 *       "message": "Заполните обязательные поля риска.",
                  *       "fieldErrors": {
-                 *         "likelihood": "Укажите целое число от 1 до 10."
+                 *         "trigger": "Заполните это поле.",
+                 *         "userOrProductImpact": "Заполните это поле."
                  *       }
                  *     }
                  */
@@ -1496,6 +1593,8 @@ export interface components {
         };
     };
     headers: {
+        /** @description Запрещает хранить ответ в кэше. */
+        NoStore: "no-store";
         /**
          * @description Устанавливает cookie сессии с Path=/, Secure, HttpOnly и SameSite=Lax.
          *     Клиент заново запрашивает GET /csrf.
@@ -1640,6 +1739,73 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+        };
+    };
+    getMcpTokenStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Текущее состояние токена */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpTokenStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    issueMcpToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Секрет нового токена и срок действия */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedMcpToken"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenOrCsrfRejected"];
+        };
+    };
+    revokeMcpToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Токен отозван или отсутствовал */
+            204: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenOrCsrfRejected"];
         };
     };
     listAccounts: {
@@ -1847,7 +2013,7 @@ export interface operations {
             query?: {
                 /** @description Представление реестра */
                 view?: "active" | "archive" | "mine" | "review";
-                /** @description Поиск по названию, причине, возможному событию и последствиям для продукта */
+                /** @description Поиск по названию и любой из четырёх частей описания */
                 q?: string;
                 /**
                  * @description UUID фильтрует active и archive по текущему назначению.

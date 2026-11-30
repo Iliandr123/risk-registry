@@ -81,6 +81,26 @@ class AccountController {
         return accounts.requireWorkingAccount(session);
     }
 
+    @GetMapping("/me/mcp-token")
+    McpToken.Status mcpTokenStatus(@CookieValue(name = NAME, required = false) String session) {
+        return accounts.mcpTokenStatus(session);
+    }
+
+    @PostMapping("/me/mcp-token")
+    ResponseEntity<McpToken.Issued> issueMcpToken(@CookieValue(name = NAME, required = false) String session,
+            @RequestHeader(name = CSRF_HEADER, required = false) String csrf) {
+        requireSessionCsrf(session, csrf);
+        return ResponseEntity.status(201).body(accounts.issueMcpToken(session));
+    }
+
+    @DeleteMapping("/me/mcp-token")
+    ResponseEntity<Void> revokeMcpToken(@CookieValue(name = NAME, required = false) String session,
+            @RequestHeader(name = CSRF_HEADER, required = false) String csrf) {
+        requireSessionCsrf(session, csrf);
+        accounts.revokeMcpToken(session);
+        return ResponseEntity.noContent().build();
+    }
+
     @PostMapping("/me/password")
     ResponseEntity<Void> password(@CookieValue(name = NAME, required = false) String session,
             @RequestHeader(name = CSRF_HEADER, required = false) String csrf, @RequestBody JsonNode body) {

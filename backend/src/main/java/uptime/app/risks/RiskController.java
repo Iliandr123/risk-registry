@@ -236,14 +236,18 @@ class RiskController {
             case "unblock" -> EventAction.UNBLOCK;
             default -> throw ApiProblem.notFound();
         };
-        requireObject(body, Set.of("versionId", "expectedRevision", "comment"));
+        requireObject(body, Set.of("versionId", "expectedRevision", "comment", "reviewEdits"));
+        JsonNode reviewEdits = body.get("reviewEdits");
+        if (reviewEdits != null && event != EventAction.APPROVE) {
+            throw ApiProblem.invalidRequest();
+        }
         JsonNode comment = body.get("comment");
         if (comment != null && (!comment.isTextual() || comment.asText().isBlank()
                 || comment.asText().indexOf('\0') >= 0)) {
             throw ApiProblem.invalidRequest();
         }
         return risks.act(member, pathId(id), requestId(body, "versionId"), revision(body, "expectedRevision"), event,
-                comment == null ? null : comment.asText());
+                comment == null ? null : comment.asText(), reviewEdits);
     }
 
     @PostMapping("/{id}/assessment/confirm")

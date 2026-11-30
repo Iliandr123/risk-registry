@@ -35,6 +35,7 @@ import uptime.app.risks.RiskProposalReview.OccurrenceSet;
 import uptime.app.risks.RiskProposalReview.OccurrenceSetVersion;
 import uptime.app.risks.RiskProposalReview.OccurrenceWrite;
 import uptime.app.risks.RiskProposalReview.ReviewEvent;
+import uptime.app.risks.RiskProposalReview.ReviewFields;
 import uptime.app.risks.RiskProposalReview.Submission;
 import uptime.app.risks.RiskProposalReviewStore.ResponseDraft;
 import uptime.app.risks.RiskResponses.Assessment;
@@ -68,7 +69,7 @@ import uptime.app.risks.RiskVersion.Status;
 
 @Service
 @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-class RiskService {
+public class RiskService {
     private static final int OCCURRENCE_PAGE_SIZE = 20;
     private final RiskStore store;
     private final RiskOccurrenceStore occurrenceStore;
@@ -79,6 +80,17 @@ class RiskService {
     private final ObjectMapper json;
 
     record ManualReviewDateEdit(LocalDate expected, LocalDate value) {}
+
+    public record FirstDraftInput(UUID groupId, DraftFields fields) {
+        public static FirstDraftInput parse(UUID groupId, JsonNode fields) {
+            if (fields.has("groupId") || fields.has("riskState") || fields.has("closureReason")) {
+                throw ApiProblem.invalidRequest();
+            }
+            return new FirstDraftInput(groupId, DraftFields.initial().merge(fields));
+        }
+    }
+
+    public record CreatedDraft(UUID riskId, UUID versionId, long revision, long occurrenceSetRevision, String status) {}
 
     RiskService(RiskStore store, RiskOccurrenceStore occurrenceStore, RiskGroupStore groups, AccountDirectory accounts,
                 RiskCalendar calendar, RiskProposalReviewStore reviewStore, ObjectMapper json) {
@@ -133,7 +145,7 @@ class RiskService {
             throw ApiProblem.invalidRequest();
         }
         DraftFields fields = previous.mergePublished(input);
-        if (fields.equals(previous) && !dateChanged) {
+        if (fields.changesFrom(previous).isEmpty() && !dateChanged) {
             return published(member, risk);
         }
         UUID updatedId = store.insertPublishedEdit(risk, member.id(), fields, manualDate, now);
@@ -142,7 +154,15 @@ class RiskService {
     }
 
     RiskOccurrence.Page occurrences(UUID id, String encodedCursor) {
-        requirePublished(risk(id, false));
+        return occurrences(id, encodedCursor, false);
+    }
+
+    RiskOccurrence.Page occurrences(UUID id, String encodedCursor, boolean activeOnly) {
+        Risk risk = risk(id, false);
+        requirePublished(risk);
+        if (activeOnly && version(risk, risk.publishedVersionId()).fields().riskState() != RiskState.ACTIVE) {
+            throw ApiProblem.notFound();
+        }
         Cursor cursor = encodedCursor == null ? null : Cursor.decode(id, encodedCursor);
         var items = occurrenceStore.page(id, cursor, OCCURRENCE_PAGE_SIZE + 1);
         if (items.size() <= OCCURRENCE_PAGE_SIZE) {
@@ -277,10 +297,12 @@ class RiskService {
                 RiskProposalReviewStore.SubmittedReply::eventId, RiskProposalReviewStore.SubmittedReply::reply));
         var submissions = events.stream().filter(event -> event.action() == EventAction.SUBMIT).toList();
         var latest = submissions.isEmpty() ? null : reviewStore.snapshot(submissions.getLast().id()).orElse(null);
+        var reviewFields = first && version.status() == Status.IN_REVIEW && latest == null && member.reviewer()
+                ? new ReviewFields(version.fields()) : null;
         var previous = submissions.size() < 2 ? null
                 : reviewStore.snapshot(submissions.get(submissions.size() - 2).id()).orElse(null);
         return new Details(new Identity(version), first ? ProposalKind.FIRST : ProposalKind.EDIT,
-                participant(version.authorId()), editableFields, responseDraft, events.stream()
+                participant(version.authorId()), editableFields, reviewFields, responseDraft, events.stream()
                         .map(event -> new ReviewEvent(Long.toString(event.id()), participant(event.actorId()),
                                 event.action(), event.occurredAt(), event.comment(), replies.get(event.id())))
                         .toList(), latest, RiskProposalReview.compare(previous, latest));
@@ -316,9 +338,21 @@ class RiskService {
     Proposal create(Member member, JsonNode input) {
         DraftFields fields = DraftFields.initial().merge(input);
         UUID groupId = proposalGroup(input, null);
+        return proposal(insertFirstDraft(member, fields, groupId), false);
+    }
+
+    @Transactional
+    public CreatedDraft createFirstDraft(Member member, FirstDraftInput input) {
+        requireGroup(input.groupId());
+        RiskVersion version = insertFirstDraft(member, input.fields(), input.groupId());
+        return new CreatedDraft(version.riskId(), version.id(), version.revision(),
+                risk(version.riskId(), false).occurrenceSetRevision(), version.status().name());
+    }
+
+    private RiskVersion insertFirstDraft(Member member, DraftFields fields, UUID groupId) {
         UUID riskId = UUID.randomUUID();
         store.insertRisk(riskId);
-        return proposal(store.insertDraft(riskId, member.id(), fields, groupId), false);
+        return store.insertDraft(riskId, member.id(), fields, groupId);
     }
 
     @Transactional
@@ -374,6 +408,21 @@ class RiskService {
     @Transactional
     Submission submit(Member member, UUID id, UUID versionId, UUID operationId, long revision,
                       Long occurrenceSetRevision, JsonNode body) {
+        return submit(member, id, versionId, operationId, revision, occurrenceSetRevision, body, false);
+    }
+
+    @Transactional
+    public Submission submitFirstDraft(Member member, UUID id, UUID versionId, UUID operationId, long revision,
+                                       long occurrenceSetRevision) {
+        var body = json.createObjectNode()
+                .put("expectedRevision", revision)
+                .put("expectedOccurrenceSetRevision", occurrenceSetRevision);
+        body.putObject("fields");
+        return submit(member, id, versionId, operationId, revision, occurrenceSetRevision, body, true);
+    }
+
+    private Submission submit(Member member, UUID id, UUID versionId, UUID operationId, long revision,
+                              Long occurrenceSetRevision, JsonNode body, boolean firstDraftOnly) {
         Risk risk = risk(id, true);
         RiskVersion version = version(risk, versionId);
         requireAuthor(version, member);
@@ -386,7 +435,7 @@ class RiskService {
             }
             return operation.result();
         }
-        requireTransition(version.editable());
+        requireTransition(firstDraftOnly ? !risk.published() && version.status() == Status.DRAFT : version.editable());
         if (version.revision() != revision) {
             throw new ApiProblem(409, "PROPOSAL_REVISION_CONFLICT", "Предложение изменилось. Обновите карточку.");
         }
@@ -462,13 +511,18 @@ class RiskService {
             return previous;
         }
         UUID groupId = RiskController.nullableRequestId(input, "groupId");
+        requireGroup(groupId);
+        return groupId;
+    }
+
+    private void requireGroup(UUID groupId) {
         if (groupId != null && groups.find(groupId).isEmpty()) {
             throw ApiProblem.invalidRequest();
         }
-        return groupId;
     }
     @Transactional
-    Identity act(Member member, UUID id, UUID versionId, long revision, EventAction action, String comment) {
+    Identity act(Member member, UUID id, UUID versionId, long revision, EventAction action, String comment,
+                 JsonNode reviewEdits) {
         boolean byAuthor = action == EventAction.SUBMIT || action == EventAction.WITHDRAW;
         if (!byAuthor) {
             requireReviewer(member);
@@ -522,6 +576,12 @@ class RiskService {
         };
         DraftFields fields = version.fields();
         if (target == Status.APPROVED) {
+            if (reviewEdits != null) {
+                if (risk.published()) {
+                    throw ApiProblem.invalidRequest();
+                }
+                fields = fields.mergeReviewEdits(reviewEdits);
+            }
             if (risk.published() || fields.riskState() != RiskState.ACTIVE) {
                 fields.requireCompletion();
             }
@@ -638,7 +698,8 @@ class RiskService {
     }
 
     private static boolean matches(DraftFields fields, String search) {
-        return Stream.of(fields.title(), fields.cause(), fields.possibleEvent(), fields.productConsequences())
+        return Stream.of(fields.title(), fields.trigger(), fields.immediateEffect(), fields.userOrProductImpact(), fields.loss())
+                .filter(Objects::nonNull)
                 .anyMatch(value -> value.toLowerCase(Locale.ROOT).contains(search));
     }
 
@@ -672,8 +733,8 @@ class RiskService {
 
     private Snapshot snapshot(RiskVersion version) {
         DraftFields fields = version.fields();
-        return new Snapshot(version.id(), fields.title(), fields.cause(), fields.possibleEvent(),
-                fields.productConsequences(), fields.likelihood(), fields.impact(),
+        return new Snapshot(version.id(), fields.title(), fields.trigger(), fields.immediateEffect(),
+                fields.userOrProductImpact(), fields.loss(), fields.likelihood(), fields.impact(),
                 Priority.from(fields), fields.decisionNote(), fields.trackerUrl(), fields.riskState(), fields.closureReason());
     }
 

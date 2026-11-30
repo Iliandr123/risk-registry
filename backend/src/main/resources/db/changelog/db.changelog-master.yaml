@@ -26,3 +26,12 @@ databaseChangeLog:
   - include:
       file: 009-risk-proposal-review.sql
       relativeToChangelogFile: true
+  - include:
+      file: 010-risk-description-chain.sql
+      relativeToChangelogFile: true
+  - include:
+      file: 011-mcp-tokens.sql
+      relativeToChangelogFile: true
+  - include:
+      file: 012-mcp-draft-operations.sql
+      relativeToChangelogFile: true

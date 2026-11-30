@@ -1,5 +1,5 @@
 import { useId } from "react";
-import type { Assignee, Category, CompletionFields, Fields, Priority, ProposalStatus, PublishedRisk, RiskState } from "./api";
+import type { Assignee, Category, CompletionFields, Fields, Priority, ProposalStatus, PublishedRisk, ReviewEdits, RiskState } from "./api";
 import { RiskFormField, type FieldErrors } from "./risk-form";
 
 export const categories: Record<Category, string> = { LOW: "Низкий", MEDIUM: "Средний", HIGH: "Высокий" };
@@ -29,9 +29,23 @@ function previewPriority({ likelihood, impact }: Pick<Fields, "likelihood" | "im
   return { score, category: score < 20 ? "LOW" : score < 40 ? "MEDIUM" : "HIGH", criticalImpact: impact >= 9 };
 }
 
-const textFields = [
-  ["cause", "Причина"], ["possibleEvent", "Возможное событие"], ["productConsequences", "Последствия для продукта"],
-] as const;
+export const descriptionLabels = {
+  trigger: "Если…",
+  immediateEffect: "То…",
+  userOrProductImpact: "В результате…",
+  loss: "Тогда…",
+};
+
+const descriptionFields = [
+  { key: "trigger", required: true,
+    placeholder: "Что может произойти и при каких условиях? Какой части продукта это касается?" },
+  { key: "immediateEffect", required: false,
+    placeholder: "Что сразу нарушится в работе системы или процесса, если это произойдёт?" },
+  { key: "userOrProductImpact", required: true,
+    placeholder: "Что изменится для пользователей или продукта? Какое действие станет недоступно, усложнится или даст результат позже?" },
+  { key: "loss", required: false,
+    placeholder: "Кто и что потеряет? Опишите потери словами и добавьте масштаб, если он известен." },
+] as const satisfies readonly { key: keyof typeof descriptionLabels; required: boolean; placeholder: string }[];
 
 function Tracker({ value }: { value: string }) {
   return /^https?:\/\//i.test(value)
@@ -44,8 +58,11 @@ export function FieldDetails({ fields, owner, priority }: {
 }) {
   const score = priority ?? previewPriority(fields);
   return <div className="details">
-    <dl className="details">
-      {textFields.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{fields[key] || "—"}</dd></div>)}
+    <dl className="details description-chain">
+      {descriptionFields.map(({ key, placeholder }) => <div key={key}>
+        <dt>{descriptionLabels[key]}</dt>
+        <dd>{fields[key]?.trim() ? fields[key] : <span className="muted">{placeholder}</span>}</dd>
+      </div>)}
     </dl>
     <dl className="detail-metrics">
       {owner && <div><dt>Прежний владелец</dt><dd>{owner.displayName}{!owner.active && <small className="overdue">Отключён</small>}</dd></div>}
@@ -87,18 +104,19 @@ export function CompletionEditor({ fields, onChange, errors = {} }: {
 const requiredFields = "Поля со звёздочкой обязательны.";
 const draftRequirements = "Поля со звёздочкой нужны для отправки на ревью. Черновик можно сохранить частично.";
 
-export function FieldEditor({ fields, setFields, published = false, errors = {} }: {
-  fields: Fields;
-  setFields: (fields: Fields) => void;
-  published?: boolean;
+export type ReviewableFields = Pick<Fields, keyof ReviewEdits>;
+
+export function ReviewableFieldsEditor({ fields, setFields, requireComplete, errors = {} }: {
+  fields: ReviewableFields;
+  setFields: (fields: ReviewableFields) => void;
+  requireComplete: boolean;
   errors?: FieldErrors;
 }) {
   const id = useId();
   const [likelihood, impact] = [fields.likelihood, fields.impact];
   const priority = previewPriority({ likelihood, impact });
 
-  function textInput(key: keyof Pick<Fields, "title" | "cause" | "possibleEvent" | "productConsequences" |
-    "decisionNote" | "trackerUrl" | "closureReason">) {
+  function textInput(key: keyof typeof descriptionLabels | "title") {
     return { value: fields[key] ?? "", onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
       setFields({ ...fields, [key]: event.target.value || null }) };
   }
@@ -111,13 +129,16 @@ export function FieldEditor({ fields, setFields, published = false, errors = {} 
   }
 
   return <>
-    <p className="muted">{published ? requiredFields : draftRequirements}</p>
+    <p className="muted">{requireComplete ? requiredFields : draftRequirements}</p>
     <RiskFormField name="title" label="Название" required error={errors.title}>{(control) =>
       <input {...control} {...textInput("title")} />}
     </RiskFormField>
-    {textFields.map(([key, label]) => <RiskFormField key={key} name={key} label={label} required error={errors[key]}>{(control) =>
-      <textarea {...control} rows={2} {...textInput(key)} />}
-    </RiskFormField>)}
+    <div className="stack description-chain">
+      {descriptionFields.map(({ key, required, placeholder }) => <RiskFormField key={key} name={key}
+        label={descriptionLabels[key]} required={required} error={errors[key]}>{(control) =>
+        <textarea {...control} rows={3} placeholder={placeholder} {...textInput(key)} />}
+      </RiskFormField>)}
+    </div>
     <div className="form-grid">
       <div className="stack">
         {scoreInput("likelihood", "Вероятность")}
@@ -131,6 +152,23 @@ export function FieldEditor({ fields, setFields, published = false, errors = {} 
     </div>
     <p className="muted">Учитывайте действующие меры. Запланированные меры учитываются после внедрения.</p>
     {priority && <p><PriorityBadge priority={priority} /></p>}
+  </>;
+}
+
+export function FieldEditor({ fields, setFields, published = false, errors = {} }: {
+  fields: Fields;
+  setFields: (fields: Fields) => void;
+  published?: boolean;
+  errors?: FieldErrors;
+}) {
+  function textInput(key: "decisionNote" | "trackerUrl" | "closureReason") {
+    return { value: fields[key] ?? "", onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+      setFields({ ...fields, [key]: event.target.value || null }) };
+  }
+
+  return <>
+    <ReviewableFieldsEditor fields={fields} setFields={(values) => setFields({ ...fields, ...values })}
+      requireComplete={published} errors={errors} />
     <RiskFormField name="decisionNote" label="Решение и меры" error={errors.decisionNote}>{(control) =>
       <textarea {...control} rows={3} {...textInput("decisionNote")} />}
     </RiskFormField>

@@ -1,5 +1,7 @@
 package uptime.app.http;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.Map;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -15,7 +17,7 @@ class ApiErrors {
         if (problem.retryAfter() > 0) {
             response.header(HttpHeaders.RETRY_AFTER, Long.toString(problem.retryAfter()));
         }
-        return response.body(new ErrorBody(problem.code(), problem.getMessage()));
+        return response.body(new ErrorBody(problem.code(), problem.getMessage(), problem.fieldErrors()));
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
@@ -28,5 +30,6 @@ class ApiErrors {
         return problem(ApiProblem.notFound());
     }
 
-    private record ErrorBody(String code, String message) {}
+    private record ErrorBody(String code, String message,
+                             @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, String> fieldErrors) {}
 }

@@ -112,8 +112,8 @@ test("API групп рисков: справочник, публикация, �
     [firstGroup, secondGroup].sort((a, b) => a.id.localeCompare(b.id)));
 
   const fields = {
-    title: `Риск ${suffix}`, cause: "Ручная обработка", possibleEvent: "Очередь растёт",
-    productConsequences: "Оплаты задерживаются", likelihood: 4, impact: 5,
+    title: `Риск ${suffix}`, trigger: "Ручная обработка", immediateEffect: "Очередь растёт",
+    userOrProductImpact: "Оплаты задерживаются", likelihood: 4, impact: 5,
   };
   const revision = (draft: Draft) => ({ versionId: draft.versionId, expectedRevision: draft.revision });
   const action = (path: string, name: string, draft: Draft, actor = reviewer) =>

@@ -7,7 +7,7 @@ import { upstream } from "./upstream";
 
 export default async function Page({ searchParams }: { searchParams: Promise<Query> }) {
   const query = await searchParams;
-  const view = sections.find((section) => section.id === query.view)?.id ?? "active";
+  const view = query.view === "password" ? "password" : sections.find((section) => section.id === query.view)?.id ?? "active";
   const requestHeaders = await headers();
   const api = createApi(() => {}, (path, init) => upstream(path, init, requestHeaders));
 
@@ -25,6 +25,8 @@ export default async function Page({ searchParams }: { searchParams: Promise<Que
       initial.accounts = await api.accounts();
     } else if (view === "groups") {
       initial.groups = await api.groups();
+    } else if (view === "profile") {
+      if (!account.mustChangePassword) initial.mcpToken = await api.mcpTokenStatus();
     } else if (view !== "password") {
       const listQuery = registerUrl(view, query);
       const [list, participants, groups] = await Promise.all([

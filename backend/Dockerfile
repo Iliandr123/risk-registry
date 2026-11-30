@@ -1,7 +1,7 @@
 FROM eclipse-temurin:25-jdk AS build
 WORKDIR /app/backend
 COPY backend/ ./
-COPY api/openapi.yml /app/api/openapi.yml
+COPY api/openapi.yml api/mcp-tools.yml /app/api/
 RUN sh ./gradlew --no-daemon bootJar
 
 FROM eclipse-temurin:25-jre

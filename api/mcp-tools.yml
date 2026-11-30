@@ -1,0 +1,293 @@
+schemaDialect: https://json-schema.org/draft/2020-12/schema
+transport:
+  path: /mcp
+  description: |
+    Внутренний маршрут Streamable HTTP по HTTPS. На каждом запросе, включая
+    initialize и tools/list, сервер проверяет Authorization: Bearer и текущее
+    право владельца токена работать с реестром. Отсутствующий, неизвестный,
+    истёкший или отозванный токен либо утрата рабочего доступа дают HTTP 401
+    до вызова инструмента. Маршрут принимает клиентов без заголовка Origin.
+    Запрос с заголовком Origin даёт HTTP 403.
+    Ответы с персональными данными возвращаются с Cache-Control: no-store.
+result:
+  description: |
+    tools/list объявляет inputSchema и outputSchema каждого инструмента.
+    Ссылки ниже разрешаются относительно этого файла. При публикации схем
+    вложенные ссылки должны разрешаться внутри каждой объявленной схемы.
+    Успешный tools/call возвращает объект по outputSchema в structuredContent
+    и его JSON-представление в текстовом блоке content.
+    Ошибка инструмента возвращает isError: true и один текстовый блок content
+    с JSON по errorSchema, без structuredContent. Некорректное сообщение
+    JSON-RPC и неизвестное имя инструмента используют ошибки протокола.
+  errorSchema: { $ref: '#/$defs/ToolError' }
+pagination: |
+  list_active_risks, list_my_risk_proposals и list_risk_occurrences возвращают
+  до 20 записей за вызов. Для первой страницы cursor пропускают. Для следующей
+  передают nextCursor предыдущей страницы тому же инструменту с тем же
+  фильтром и под тем же аккаунтом. null в nextCursor завершает чтение.
+  Некорректный или неприменимый к запросу курсор даёт INVALID_REQUEST.
+  Риски и предложения идут по возрастанию постоянного riskId. При неизменных
+  данных полный проход возвращает каждую подходящую запись один раз.
+  Случаи идут по убыванию createdAt, при совпадении времени по убыванию id,
+  как в веб-реестре. При изменениях между страницами общей фиксации данных нет.
+links: |
+  Сервер строит абсолютный HTTPS-адрес от настроенного публичного адреса
+  реестра. Для опубликованной карточки передаёт параметр risk, для первого
+  предложения передаёт view=mine, risk и version. При ссылке на опубликованный
+  риск агент указывает publishedVersionId прочитанного снимка рядом со ссылкой.
+idempotency: |
+  Для каждой карточки клиент передаёт отдельные UUID operationId для создания
+  и отправки. Если результат неизвестен, клиент повторяет исходный вызов
+  с тем же operationId и теми же аргументами. При совпадении нормализованного
+  входа возвращается исходный результат, в том числе при параллельном повторе
+  или после изменения состояния карточки. Принятый ключ с изменённым входом
+  даёт OPERATION_CONFLICT. После явного отказа клиент использует новый ключ
+  для исправленного запроса. Скилл получает подтверждение выбранных карточек
+  перед отправкой и учитывает результат каждой карточки отдельно.
+tools:
+  - name: list_risk_groups
+    description: Прочитать весь справочник групп, включая вариант «Без группы».
+    inputSchema: { type: object, additionalProperties: false }
+    outputSchema:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/$defs/Group' }
+          contains:
+            properties:
+              groupId: { const: ungrouped }
+              name: { const: Без группы }
+          minContains: 1
+          maxContains: 1
+    errors: [INVALID_REQUEST]
+  - name: list_active_risks
+    description: |
+      Прочитать страницу активных опубликованных рисков выбранной группы.
+      Пустая группа возвращает items: [] и nextCursor: null. Поля карточки
+      и publishedVersionId берутся из одного опубликованного снимка.
+      Случаи проявления запрашиваются отдельным инструментом.
+    inputSchema: { $ref: '#/$defs/GroupPageInput' }
+    outputSchema:
+      $ref: '#/$defs/Page'
+      properties:
+        items:
+          items: { $ref: '#/$defs/ActiveRisk' }
+    errors: [INVALID_REQUEST]
+  - name: list_my_risk_proposals
+    description: |
+      Прочитать страницу первых предложений текущего автора в выбранной группе.
+      Включает DRAFT, IN_REVIEW и RETURNED. Ограничение по автору действует и для
+      ревьюеров. Возвращает текущие сохранённые поля и обе ревизии.
+      Пустая группа возвращает items: [] и nextCursor: null.
+    inputSchema: { $ref: '#/$defs/GroupPageInput' }
+    outputSchema:
+      $ref: '#/$defs/Page'
+      properties:
+        items:
+          items: { $ref: '#/$defs/OpenProposal' }
+    errors: [INVALID_REQUEST]
+  - name: list_risk_occurrences
+    description: |
+      Прочитать страницу случаев активного опубликованного риска по постоянному
+      ID. Для отсутствующего, неопубликованного или архивного риска возвращается
+      одинаковый NOT_FOUND без признаков его состояния и закрытых данных.
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [riskId]
+      properties:
+        riskId: { $ref: '#/$defs/Id' }
+        cursor: { $ref: '#/$defs/Cursor' }
+    outputSchema:
+      $ref: '#/$defs/Page'
+      properties:
+        items:
+          items: { $ref: '#/$defs/Occurrence' }
+    errors: [INVALID_REQUEST, NOT_FOUND]
+  - name: create_risk_draft
+    description: |
+      Сохранить первое предложение от имени текущего участника. Группа
+      обязательна, fields может быть пустым. Пропущенные поля остаются пустыми.
+      Черновик появляется в «Моих предложениях». Ключ создания учитывает автора
+      и operationId. Черновик и исходный результат сохраняются атомарно.
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [operationId, groupId, fields]
+      properties:
+        operationId: { $ref: '#/$defs/Id' }
+        groupId: { $ref: '#/$defs/GroupId' }
+        fields:
+          $ref: '#/$defs/DraftFields'
+          unevaluatedProperties: false
+    outputSchema:
+      $ref: '#/$defs/ProposalIdentity'
+      unevaluatedProperties: false
+      required: [occurrenceSetRevision, status]
+      properties:
+        occurrenceSetRevision: { $ref: '#/$defs/Revision' }
+        status: { const: DRAFT }
+    errors: [INVALID_REQUEST, OPERATION_CONFLICT]
+  - name: submit_risk_draft
+    description: |
+      Отправить ранее сохранённый первый черновик текущего автора. Для новой
+      операции требуется DRAFT. Проверяются название, trigger, userOrProductImpact
+      и обе оценки. Поля, группа и состав случаев берутся из черновика.
+      Под блокировкой проверяются обе ревизии, создаются одно событие отправки
+      и один снимок, предложение переходит в IN_REVIEW и появляется в очереди
+      с выбранной группой. Отказ сохраняет черновик, очередь и историю.
+      Исходный результат ищется по автору, riskId, versionId и operationId
+      до проверки текущего состояния. Повтор после возврата или утверждения
+      подтверждает исходную отправку. Для новой операции над RETURNED нужен веб-интерфейс.
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [riskId, versionId, operationId, expectedRevision, expectedOccurrenceSetRevision]
+      properties:
+        riskId: { $ref: '#/$defs/Id' }
+        versionId: { $ref: '#/$defs/Id' }
+        operationId: { $ref: '#/$defs/Id' }
+        expectedRevision: { $ref: '#/$defs/Revision' }
+        expectedOccurrenceSetRevision: { $ref: '#/$defs/Revision' }
+    outputSchema:
+      $ref: '#/$defs/ProposalIdentity'
+      unevaluatedProperties: false
+      required: [operationId, status, submittedAt]
+      properties:
+        operationId: { $ref: '#/$defs/Id' }
+        status: { const: IN_REVIEW }
+        submittedAt: { type: string, format: date-time }
+    errors: [INVALID_REQUEST, FORBIDDEN, NOT_FOUND, PROPOSAL_REVISION_CONFLICT, OCCURRENCE_SET_REVISION_CONFLICT, OPERATION_CONFLICT, RISK_CONFLICT]
+errorCodes:
+  INVALID_REQUEST: Некорректные аргументы, курсор, неизвестная группа или незаполненные обязательные поля.
+  NOT_FOUND: Запрошенная запись отсутствует или закрыта правилами видимости.
+  FORBIDDEN: Запрашивающий видит предложение, но отправить его вправе только автор.
+  PROPOSAL_REVISION_CONFLICT: Ревизия предложения устарела. Нужно перечитать предложение.
+  OCCURRENCE_SET_REVISION_CONFLICT: Набор случаев изменился. Нужно открыть черновик по ссылке и сверить случаи в веб-реестре.
+  OPERATION_CONFLICT: Ключ уже принят с другим входом в пределах той же операции.
+  RISK_CONFLICT: Вид или состояние предложения не допускает новую отправку через MCP.
+$defs:
+  Id:
+    type: string
+    format: uuid
+    pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  Revision: { type: integer, minimum: 1 }
+  NonBlankText: { type: string, pattern: '\S' }
+  CardUrl: { type: string, format: uri, pattern: '^https://' }
+  Cursor: { type: string, minLength: 1 }
+  GroupId:
+    oneOf:
+      - { $ref: '#/$defs/Id' }
+      - { const: ungrouped }
+  Group:
+    type: object
+    additionalProperties: false
+    required: [groupId, name]
+    properties:
+      groupId: { $ref: '#/$defs/GroupId' }
+      name: { $ref: '#/$defs/NonBlankText' }
+  GroupPageInput:
+    type: object
+    additionalProperties: false
+    required: [groupId]
+    properties:
+      groupId: { $ref: '#/$defs/GroupId' }
+      cursor: { $ref: '#/$defs/Cursor' }
+  Page:
+    type: object
+    additionalProperties: false
+    required: [items, nextCursor]
+    properties:
+      items: { type: array, maxItems: 20 }
+      nextCursor:
+        anyOf:
+          - { $ref: '#/$defs/Cursor' }
+          - { type: 'null' }
+  Priority:
+    type: object
+    additionalProperties: false
+    required: [score, category, criticalImpact]
+    properties:
+      score: { type: integer, minimum: 1, maximum: 100, description: Вероятность × влияние. }
+      category:
+        type: string
+        enum: [LOW, MEDIUM, HIGH]
+        description: LOW — 1–19, MEDIUM — 20–39, HIGH — 40–100.
+      criticalImpact: { type: boolean, description: true при влиянии 9 или 10. }
+  DraftFields:
+    type: object
+    properties:
+      title: { type: [string, 'null'] }
+      trigger: { type: [string, 'null'], description: Если… }
+      immediateEffect: { type: [string, 'null'], description: То… }
+      userOrProductImpact: { type: [string, 'null'], description: В результате… }
+      loss: { type: [string, 'null'], description: Тогда… }
+      likelihood: { type: [integer, 'null'], minimum: 1, maximum: 10 }
+      impact: { type: [integer, 'null'], minimum: 1, maximum: 10 }
+      decisionNote: { type: [string, 'null'], description: Решение и меры. }
+      trackerUrl: { type: [string, 'null'], format: uri }
+  ActiveRisk:
+    $ref: '#/$defs/DraftFields'
+    unevaluatedProperties: false
+    required: [riskId, publishedVersionId, url, title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact, priority, decisionNote, trackerUrl]
+    properties:
+      riskId: { $ref: '#/$defs/Id' }
+      publishedVersionId: { $ref: '#/$defs/Id' }
+      url: { $ref: '#/$defs/CardUrl' }
+      title: { $ref: '#/$defs/NonBlankText' }
+      trigger: { $ref: '#/$defs/NonBlankText' }
+      userOrProductImpact: { $ref: '#/$defs/NonBlankText' }
+      likelihood: { type: integer }
+      impact: { type: integer }
+      priority: { $ref: '#/$defs/Priority' }
+  ProposalIdentity:
+    type: object
+    required: [riskId, versionId, revision, url]
+    properties:
+      riskId: { $ref: '#/$defs/Id' }
+      versionId: { $ref: '#/$defs/Id' }
+      revision: { $ref: '#/$defs/Revision' }
+      url: { $ref: '#/$defs/CardUrl' }
+  OpenProposal:
+    $ref: '#/$defs/ProposalIdentity'
+    unevaluatedProperties: false
+    required: [occurrenceSetRevision, status, groupId, fields]
+    properties:
+      occurrenceSetRevision: { $ref: '#/$defs/Revision' }
+      status: { enum: [DRAFT, IN_REVIEW, RETURNED] }
+      groupId: { $ref: '#/$defs/GroupId' }
+      fields:
+        $ref: '#/$defs/DraftFields'
+        unevaluatedProperties: false
+        required: [title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact, decisionNote, trackerUrl]
+  Occurrence:
+    type: object
+    additionalProperties: false
+    required: [id, createdAt, text, url]
+    properties:
+      id: { $ref: '#/$defs/Id' }
+      createdAt: { type: string, format: date-time }
+      text:
+        anyOf:
+          - { $ref: '#/$defs/NonBlankText' }
+          - { type: 'null' }
+      url: { type: [string, 'null'], format: uri, pattern: '^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+' }
+    anyOf:
+      - properties:
+          text: { type: string }
+      - properties:
+          url: { type: string }
+  ToolError:
+    type: object
+    additionalProperties: false
+    required: [code, message]
+    properties:
+      code:
+        enum: [INVALID_REQUEST, NOT_FOUND, FORBIDDEN, PROPOSAL_REVISION_CONFLICT, OCCURRENCE_SET_REVISION_CONFLICT, OPERATION_CONFLICT, RISK_CONFLICT]
+      message: { $ref: '#/$defs/NonBlankText' }
+      fieldErrors:
+        type: object
+        additionalProperties: { $ref: '#/$defs/NonBlankText' }

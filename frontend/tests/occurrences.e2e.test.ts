@@ -77,8 +77,8 @@ test("API случаев проявления риска: хранение, па
   const teammate = await addMember("teammate");
 
   const newRisk = (title: string) => author.send("/risks", "POST", {
-    title: `${title} ${suffix}`, cause: "Ручная очередь", possibleEvent: "Очередь растёт",
-    productConsequences: "Заявки обрабатываются позже", likelihood: 4, impact: 5,
+    title: `${title} ${suffix}`, trigger: "Ручная очередь", immediateEffect: "Очередь растёт",
+    userOrProductImpact: "Заявки обрабатываются позже", likelihood: 4, impact: 5,
   }).then((response) => read<Proposal>(response, 201));
   const revision = ({ versionId, revision }: Pick<Proposal, "versionId" | "revision">) =>
     ({ versionId, expectedRevision: revision });
@@ -265,17 +265,133 @@ test("API случаев проявления риска: хранение, па
   assert.equal((await getPublished(otherPath)).snapshot.riskState, "MATERIALIZED");
   await t.test("Предложение API: приватные случаи, атомарная отправка, снимки и права",
     (scenario) => checkProposalReview(scenario, { admin, author, reviewer, teammate }));
+  await t.test("Цепочка описания: черновик, ревью, история правок и поиск",
+    () => checkDescriptionChain(author, reviewer, teammate));
 });
 
 type Session = Awaited<ReturnType<typeof signIn>>;
+
+async function checkDescriptionChain(author: Session, reviewer: Session, teammate: Session) {
+  const suffix = randomUUID().slice(0, 8);
+  const trigger = `Условие ${suffix} СРАБОТАЛО`;
+  const userOrProductImpact = `Результат ${suffix} нарушен`;
+  const immediateEffect = `Очередь ${suffix} растёт`;
+  const loss = `Потери ${suffix} растут`;
+  const omitted = { immediateEffect: null, loss: null };
+  const draft = await read<Proposal>(
+    await author.send("/risks", "POST", { title: `Карточка ${suffix}` }), 201, "createRisk");
+  const path = `/risks/${draft.riskId}`;
+  const proposal = `${path}/proposals/${draft.versionId}`;
+  const save = async (revision: number, fields: Schemas["DraftFields"]) => read<Proposal>(
+    await author.send(`${path}/draft`, "PATCH", { versionId: draft.versionId, expectedRevision: revision, fields }),
+    200, "saveRiskDraft");
+  const submit = (revision: number, fields: Schemas["DraftFields"] = {}) =>
+    author.send(`${proposal}/submissions`, "POST", {
+      operationId: randomUUID(), expectedRevision: revision, expectedOccurrenceSetRevision: 1, fields,
+    });
+  const action = async (name: "return" | "approve", revision: number) => read<Schemas["DraftActionResult"]>(
+    await reviewer.send(`${path}/draft/${name}`, "POST", {
+      versionId: draft.versionId, expectedRevision: revision,
+      ...(name === "return" && { comment: "Уточните описание" }),
+    }), 200, "actOnRiskDraft");
+  const details = async () => read<Schemas["RiskProposalDetails"]>(
+    await reviewer.send(proposal), 200, "getRiskProposal");
+  const checkMissingText = async (response: Response, operation: keyof operations) => {
+    const error = await read<Schemas["Error"]>(response, 400, operation);
+    assert.equal(error.code, "INVALID_REQUEST");
+    assert.deepEqual(Object.keys(error.fieldErrors ?? {}).sort(), ["trigger", "userOrProductImpact"]);
+  };
+
+  const partial = await save(draft.revision, { likelihood: 4, impact: 5, trigger: " \t", immediateEffect: "\n" });
+  assert.equal(partial.fields.trigger, " \t");
+  assert.equal(partial.fields.userOrProductImpact, null);
+  assert.equal(partial.fields.immediateEffect, null);
+  assert.equal(partial.fields.loss, null);
+  await checkMissingText(await submit(partial.revision), "submitRiskProposal");
+  const first = await read<Schemas["RiskProposalSubmissionResult"]>(
+    await submit(partial.revision, { trigger, userOrProductImpact }), 200, "submitRiskProposal");
+  const firstReview = await details();
+  const firstFields = firstReview.latestSubmission?.fields;
+  assert.ok(firstFields && "trigger" in firstFields);
+  assert.equal(firstFields.immediateEffect, omitted.immediateEffect);
+  assert.equal(firstFields.loss, omitted.loss);
+  assert.equal((await teammate.send(proposal)).status, 404);
+
+  const returned = await action("return", first.revision);
+  const second = await read<Schemas["RiskProposalSubmissionResult"]>(
+    await submit(returned.revision, { immediateEffect: "", loss: null }), 200, "submitRiskProposal");
+  const secondReview = await details();
+  assert.deepEqual(secondReview.latestSubmission?.fields, firstFields);
+  assert.deepEqual(secondReview.comparison?.fields, []);
+
+  const returnedAgain = await action("return", second.revision);
+  const third = await read<Schemas["RiskProposalSubmissionResult"]>(
+    await submit(returnedAgain.revision, { immediateEffect, loss }), 200, "submitRiskProposal");
+  assert.deepEqual((await details()).comparison?.fields, [
+    { field: "immediateEffect", before: null, after: immediateEffect },
+    { field: "loss", before: null, after: loss },
+  ]);
+  const returnedWithText = await action("return", third.revision);
+  const fourth = await read<Schemas["RiskProposalSubmissionResult"]>(
+    await submit(returnedWithText.revision, omitted), 200, "submitRiskProposal");
+  assert.deepEqual((await details()).comparison?.fields, [
+    { field: "immediateEffect", before: immediateEffect, after: null },
+    { field: "loss", before: loss, after: null },
+  ]);
+  const approved = await action("approve", fourth.revision);
+  const card = await read<Schemas["PublishedRisk"]>(await teammate.send(path), 200, "getRisk");
+  assert.equal(card.snapshot.immediateEffect, null);
+  assert.equal(card.snapshot.loss, null);
+  const patch = (versionId: string, fields: Schemas["DraftFields"]) =>
+    reviewer.send(path, "PATCH", { expectedPublishedVersionId: versionId, fields });
+  await checkMissingText(await patch(approved.versionId, { trigger: null, userOrProductImpact: " " }), "updatePublishedRisk");
+  const populated = await read<Schemas["PublishedRisk"]>(
+    await patch(approved.versionId, { immediateEffect, loss }), 200, "updatePublishedRisk");
+  const search = async (fragment: string, view = "active") => read<Schemas["PublishedRiskList"]>(
+    await teammate.send(`/risks?${new URLSearchParams({ q: fragment, view })}`), 200, "listRisks");
+  const terms = [`Условие ${suffix} сработало`, `Результат ${suffix}`, `Очередь ${suffix}`, `Потери ${suffix}`];
+  for (const term of terms) {
+    assert.deepEqual((await search(term)).items.map((risk) => risk.riskId), [draft.riskId]);
+    assert.deepEqual((await search(term, "archive")).items, []);
+  }
+  const cleared = await read<Schemas["PublishedRisk"]>(
+    await patch(populated.snapshot.versionId, { immediateEffect: null, loss: "" }), 200, "updatePublishedRisk");
+  assert.equal(cleared.snapshot.immediateEffect, null);
+  assert.equal(cleared.snapshot.loss, null);
+  const history = await read<Schemas["RiskHistory"]>(await teammate.send(`${path}/history`), 200, "getRiskHistory");
+  assert.deepEqual(history.events.findLast((event) => event.action === "FIELDS_UPDATED")?.changes, [
+    { field: "immediateEffect", previousValue: immediateEffect, newValue: null },
+    { field: "loss", previousValue: loss, newValue: null },
+  ]);
+  assert.ok(history.publishedVersions.some((snapshot) => snapshot.versionId === populated.snapshot.versionId
+    && snapshot.immediateEffect === immediateEffect && snapshot.loss === loss));
+  assert.deepEqual((await search(`Потери ${suffix}`)).items, []);
+  const restored = await read<Schemas["PublishedRisk"]>(
+    await patch(cleared.snapshot.versionId, { immediateEffect, loss }), 200, "updatePublishedRisk");
+  const completion = await read<Proposal>(await author.send(`${path}/draft`, "POST", {
+    expectedPublishedVersionId: restored.snapshot.versionId, riskState: "REMOVED", closureReason: "Риск снят",
+  }), 201, "openRiskDraft");
+  const submitted = await read<Schemas["DraftActionResult"]>(await author.send(`${path}/draft/submit`, "POST", {
+    versionId: completion.versionId, expectedRevision: completion.revision,
+  }), 200, "actOnRiskDraft");
+  await read<Schemas["DraftActionResult"]>(await reviewer.send(`${path}/draft/approve`, "POST", {
+    versionId: completion.versionId, expectedRevision: submitted.revision,
+  }), 200, "actOnRiskDraft");
+  for (const term of terms) {
+    assert.deepEqual((await search(term)).items, []);
+    assert.deepEqual((await search(term, "archive")).items.map((risk) => risk.riskId), [draft.riskId]);
+  }
+}
 
 async function checkProposalReview(t: TestContext, { admin, author, reviewer, teammate }: {
   admin: Session; author: Session; reviewer: Session; teammate: Session;
 }) {
   const suffix = randomUUID().slice(0, 8);
   const fields = {
-    title: `Очередь ${suffix}`, cause: "Ручная обработка", possibleEvent: "Очередь растёт",
-    productConsequences: "Заявки обрабатываются позже", likelihood: 4, impact: 5,
+    title: `Очередь ${suffix}`, trigger: "Ручная обработка", immediateEffect: "Очередь растёт",
+    userOrProductImpact: "Заявки обрабатываются позже", likelihood: 4, impact: 5,
+    loss: "Растут трудозатраты", decisionNote: "Разобрать на встрече",
+    trackerUrl: "https://example.test/queue",
   };
   const group = await read<Schemas["RiskGroup"]>(await admin.send("/admin/risk-groups", "POST", {
     name: `Заявки ${suffix}`,
@@ -417,6 +533,7 @@ async function checkProposalReview(t: TestContext, { admin, author, reviewer, te
   }), 200, "renameRiskGroup");
   const final = await submit(finalRequest);
   const finalDetails = await details(reviewer);
+  assert.equal("reviewFields" in finalDetails, false);
   assert.equal(finalDetails.events.at(-1)?.reply, undefined);
   assert.deepEqual(review.latestSubmission?.group, group);
   assert.deepEqual(finalDetails.latestSubmission?.group, renamed);
@@ -425,8 +542,51 @@ async function checkProposalReview(t: TestContext, { admin, author, reviewer, te
     fields: [], addedOccurrences: [], changedOccurrences: [], removedOccurrences: [],
   });
 
-  await action(reviewer, "approve", final.revision);
-  assert.equal((await details(reviewer)).status, "APPROVED");
+  const approveRequest = { versionId: draft.versionId, expectedRevision: final.revision };
+  const reviewEdits = {
+    title: "Согласованный заголовок", trigger: "Ручная сортировка", immediateEffect: null,
+    userOrProductImpact: "Команда задерживает ответы", loss: null, impact: 10,
+  } satisfies Schemas["RiskProposalReviewEdits"];
+  const approveWith = (reviewEdits: unknown, actor = reviewer, expectedRevision = final.revision) =>
+    actor.send(`${path}/draft/approve`, "POST", { ...approveRequest, expectedRevision, reviewEdits });
+  for (const actor of [author, teammate, admin]) {
+    await error(await approveWith(reviewEdits, actor), 403, "FORBIDDEN", "actOnRiskDraft");
+  }
+  await error(await approveWith(reviewEdits, reviewer, second.revision), 409, "RISK_CONFLICT", "actOnRiskDraft");
+  await error(await reviewer.send(`${path}/draft/return`, "POST", {
+    ...approveRequest, comment: "Вернуть с правками", reviewEdits,
+  }), 400, "INVALID_REQUEST", "actOnRiskDraft");
+  for (const invalid of [
+    null, [], { groupId: null }, { decisionNote: "Подмена" }, { trackerUrl: null },
+    { riskState: "REMOVED" }, { closureReason: "Подмена" }, { occurrences: [] },
+    { likelihood: 0 }, { impact: 11 }, { likelihood: 4.5 }, { impact: "10" },
+  ]) {
+    await error(await approveWith(invalid), 400, "INVALID_REQUEST", "actOnRiskDraft");
+  }
+  const incomplete = await read<Schemas["Error"]>(await approveWith({
+    title: "", trigger: null, userOrProductImpact: " ", likelihood: null, impact: null,
+  }), 400, "actOnRiskDraft");
+  assert.equal(incomplete.code, "INVALID_REQUEST");
+  assert.deepEqual(Object.keys(incomplete.fieldErrors ?? {}).sort(),
+    ["impact", "likelihood", "title", "trigger", "userOrProductImpact"]);
+  assert.deepEqual(await details(reviewer), finalDetails);
+  await error(await teammate.send(path), 404, "NOT_FOUND", "getRisk");
+
+  const approved = await read<Schemas["DraftActionResult"]>(await approveWith(reviewEdits), 200, "actOnRiskDraft");
+  assert.deepEqual(approved, {
+    riskId: draft.riskId, versionId: draft.versionId, revision: final.revision + 1, status: "APPROVED",
+  });
+  await error(await approveWith({ title: "Повторное утверждение" }, reviewer, approved.revision),
+    409, "RISK_CONFLICT", "actOnRiskDraft");
+  const approvedDetails = await details(reviewer);
+  assert.equal(approvedDetails.status, "APPROVED");
+  assert.deepEqual(approvedDetails.latestSubmission, finalDetails.latestSubmission);
+  assert.deepEqual(approvedDetails.comparison, finalDetails.comparison);
+  assert.deepEqual(approvedDetails.events.slice(0, -1), finalDetails.events);
+  const approval = approvedDetails.events.at(-1);
+  assert.equal(approval?.action, "APPROVE");
+  assert.deepEqual(approval?.actor, reviewer.member);
+  assert.equal(approval?.comment, null);
   assert.equal((await details()).kind, "FIRST");
   await error(await teammate.send(proposal), 404, "NOT_FOUND", "getRiskProposal");
   await error(await reviewer.send(`${submissions}/${final.operationId}`),
@@ -444,8 +604,63 @@ async function checkProposalReview(t: TestContext, { admin, author, reviewer, te
   assert.deepEqual((await read<Page>(await teammate.send(publicOccurrences), 200, "listRiskOccurrences")).items,
     [added.occurrence, updated.occurrence]);
   const history = await read<Schemas["RiskHistory"]>(await teammate.send(`${path}/history`), 200, "getRiskHistory");
-  assert.deepEqual(history.events.map((event) => event.action), ["APPROVE"]);
-  await read<Schemas["PublishedRisk"]>(await teammate.send(path), 200, "getRisk");
+  assert.deepEqual(history.events, [{
+    action: "APPROVE", versionId: draft.versionId, actor: reviewer.member,
+    occurredAt: approval?.occurredAt, comment: null, initialGroupName: renamed.name,
+  }]);
+  const published = await read<Schemas["PublishedRisk"]>(await teammate.send(path), 200, "getRisk");
+  assert.deepEqual(published.author, author.member);
+  assert.deepEqual(published.group, renamed);
+  assert.equal(published.assignee, null);
+  assert.deepEqual(published.snapshot, {
+    ...fields, ...reviewEdits, versionId: draft.versionId, riskState: "ACTIVE", closureReason: null,
+    priority: { score: 40, category: "HIGH", criticalImpact: true },
+  });
+
+  await t.test("из двух конкурентных утверждений с правками применяется только одно", async () => {
+    const competingDraft = await read<Proposal>(await author.send("/risks", "POST", fields), 201, "createRisk");
+    const competingPath = `/risks/${competingDraft.riskId}`;
+    const competingProposal = `${competingPath}/proposals/${competingDraft.versionId}`;
+    const submitted = await read<Schemas["DraftActionResult"]>(await author.send(`${competingPath}/draft/submit`, "POST", {
+      versionId: competingDraft.versionId, expectedRevision: competingDraft.revision,
+    }), 200, "actOnRiskDraft");
+    const before = await details(reviewer, competingProposal);
+
+    const attempts = [
+      { title: "Первое решение ревью", trigger: "Ручной разбор заявок", loss: null },
+      { title: "Второе решение ревью", userOrProductImpact: "Заявки остаются без ответа", immediateEffect: null },
+    ] satisfies Schemas["RiskProposalReviewEdits"][];
+    const results = await Promise.all(attempts.map((reviewEdits) =>
+      reviewer.send(`${competingPath}/draft/approve`, "POST", {
+        versionId: submitted.versionId, expectedRevision: submitted.revision, reviewEdits,
+      })));
+    assert.deepEqual(results.map((response) => response.status).sort((a, b) => a - b), [200, 409]);
+    const winner = results.findIndex((response) => response.status === 200);
+    const accepted = await read<Schemas["DraftActionResult"]>(results[winner], 200, "actOnRiskDraft");
+    await error(results[1 - winner], 409, "RISK_CONFLICT", "actOnRiskDraft");
+    assert.deepEqual(accepted, { ...submitted, status: "APPROVED", revision: submitted.revision + 1 });
+
+    const after = await details(reviewer, competingProposal);
+    assert.equal(after.status, "APPROVED");
+    assert.equal(after.revision, accepted.revision);
+    assert.deepEqual(after.latestSubmission, before.latestSubmission);
+    assert.deepEqual(after.events.slice(0, -1), before.events);
+    const event = after.events.at(-1);
+    assert.equal(event?.action, "APPROVE");
+    assert.deepEqual(event?.actor, reviewer.member);
+
+    const published = await read<Schemas["PublishedRisk"]>(await teammate.send(competingPath), 200, "getRisk");
+    assert.deepEqual(published.snapshot, {
+      ...fields, ...attempts[winner], versionId: submitted.versionId, riskState: "ACTIVE", closureReason: null,
+      priority: { score: 20, category: "MEDIUM", criticalImpact: false },
+    });
+    const history = await read<Schemas["RiskHistory"]>(
+      await teammate.send(`${competingPath}/history`), 200, "getRiskHistory");
+    assert.deepEqual(history.events, [{
+      action: "APPROVE", versionId: submitted.versionId, actor: reviewer.member,
+      occurredAt: event?.occurredAt, comment: null, initialGroupName: null,
+    }]);
+  });
 
   const closure = await read<Proposal>(await author.send(`${path}/draft`, "POST", {
     expectedPublishedVersionId: draft.versionId, riskState: "REMOVED",
@@ -459,7 +674,9 @@ async function checkProposalReview(t: TestContext, { admin, author, reviewer, te
   assert.deepEqual((await details(reviewer, closurePath)).latestSubmission?.fields,
     { riskState: "REMOVED", closureReason: "Приняты меры" });
   const closeReturned = await action(reviewer, "return", closeFirst.revision, "Уточните исход", closure.versionId);
-  await close(closeReturned.revision, { riskState: "MATERIALIZED", closureReason: "Случай подтверждён" });
+  const completion = await close(closeReturned.revision, {
+    riskState: "MATERIALIZED", closureReason: "Случай подтверждён",
+  });
   const closeReview = await details(reviewer, closurePath);
   assert.equal(closeReview.kind, "EDIT");
   assert.deepEqual(closeReview.latestSubmission?.occurrences, []);
@@ -467,12 +684,84 @@ async function checkProposalReview(t: TestContext, { admin, author, reviewer, te
     { field: "riskState", before: "REMOVED", after: "MATERIALIZED" },
     { field: "closureReason", before: "Приняты меры", after: "Случай подтверждён" },
   ]);
+  await error(await reviewer.send(`${path}/draft/approve`, "POST", {
+    versionId: closure.versionId, expectedRevision: completion.revision, reviewEdits,
+  }), 400, "INVALID_REQUEST", "actOnRiskDraft");
+  assert.deepEqual(await details(reviewer, closurePath), closeReview);
+  assert.deepEqual(await read<Schemas["RiskHistory"]>(await teammate.send(`${path}/history`), 200, "getRiskHistory"),
+    history);
+  await action(reviewer, "approve", completion.revision, undefined, closure.versionId);
+  const archived = await read<Schemas["PublishedRisk"]>(await teammate.send(path), 200, "getRisk");
+  assert.deepEqual(archived.snapshot, {
+    ...published.snapshot, versionId: closure.versionId, riskState: "MATERIALIZED", closureReason: "Случай подтверждён",
+  });
+
+  const ownDraft = await read<Proposal>(await reviewer.send("/risks", "POST", fields), 201, "createRisk");
+  const ownPath = `/risks/${ownDraft.riskId}`;
+  const ownRequest = { versionId: ownDraft.versionId, expectedRevision: ownDraft.revision };
+  const ownSubmission = await read<Schemas["DraftActionResult"]>(
+    await reviewer.send(`${ownPath}/draft/submit`, "POST", ownRequest), 200, "actOnRiskDraft");
+  await read<Schemas["DraftActionResult"]>(await reviewer.send(`${ownPath}/draft/approve`, "POST", {
+    ...ownRequest, expectedRevision: ownSubmission.revision, reviewEdits: { likelihood: 10 },
+  }), 200, "actOnRiskDraft");
+  const ownPublished = await read<Schemas["PublishedRisk"]>(await teammate.send(ownPath), 200, "getRisk");
+  assert.deepEqual(ownPublished.author, reviewer.member);
+  assert.equal(ownPublished.snapshot.likelihood, 10);
 
   const project = process.env.PILOT_E2E_COMPOSE_PROJECT;
+  function removeSubmissionSnapshot(versionId: string) {
+    assert.ok(project);
+    assert.match(versionId, /^[0-9a-f-]{36}$/);
+    // Reproduce the database state of a submission made before the snapshot migration.
+    const deleted = execFileSync("docker", ["compose", "-p", project, "-f", "compose.yaml", "exec", "-T", "db",
+      "psql", "-U", "risk_register", "-d", "risk_register", "-v", "ON_ERROR_STOP=1", "-Atq", "-c",
+      `DELETE FROM risk_proposal_submission_snapshots s USING risk_events e
+       WHERE s.submit_event_id = e.id AND e.version_id = '${versionId}' RETURNING e.id`],
+    { cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8" });
+    assert.match(deleted.trim(), /^[1-9][0-9]*$/);
+  }
+  await t.test("утверждение с правками старого первого предложения без снимка", {
+    skip: project ? false : "Задайте PILOT_E2E_COMPOSE_PROJECT отдельной тестовой базы.",
+  }, async () => {
+    const reviewFields = {
+      title: `Старое предложение ${suffix}`, trigger: fields.trigger, immediateEffect: null,
+      userOrProductImpact: fields.userOrProductImpact, loss: null, likelihood: fields.likelihood, impact: fields.impact,
+    };
+    const legacy = await read<Proposal>(await author.send("/risks", "POST", {
+      ...reviewFields, decisionNote: fields.decisionNote, trackerUrl: fields.trackerUrl,
+    }), 201, "createRisk");
+    const legacyPath = `/risks/${legacy.riskId}`;
+    const legacyProposal = `${legacyPath}/proposals/${legacy.versionId}`;
+    await read<Schemas["DraftActionResult"]>(await author.send(`${legacyPath}/draft/submit`, "POST", {
+      versionId: legacy.versionId, expectedRevision: legacy.revision,
+    }), 200, "actOnRiskDraft");
+    removeSubmissionSnapshot(legacy.versionId);
+
+    const inReview = await details(reviewer, legacyProposal);
+    assert.equal(inReview.kind, "FIRST");
+    assert.equal(inReview.status, "IN_REVIEW");
+    assert.equal(inReview.latestSubmission, null);
+    assert.equal(inReview.comparison, null);
+    assert.deepEqual(inReview.reviewFields, reviewFields);
+    assert.equal("reviewFields" in await details(author, legacyProposal), false);
+    for (const actor of [teammate, admin]) {
+      await error(await actor.send(legacyProposal), 404, "NOT_FOUND", "getRiskProposal");
+    }
+
+    const title = `${inReview.reviewFields.title} после ревью`;
+    await read<Schemas["DraftActionResult"]>(await reviewer.send(`${legacyPath}/draft/approve`, "POST", {
+      versionId: legacy.versionId, expectedRevision: inReview.revision, reviewEdits: { title },
+    }), 200, "actOnRiskDraft");
+    const published = await read<Schemas["PublishedRisk"]>(await teammate.send(legacyPath), 200, "getRisk");
+    assert.equal(published.snapshot.title, title);
+    const approved = await details(reviewer, legacyProposal);
+    assert.equal(approved.status, "APPROVED");
+    assert.equal(approved.latestSubmission, null);
+    assert.equal("reviewFields" in approved, false);
+  });
   await t.test("старый возврат без снимка", {
     skip: project ? false : "Задайте PILOT_E2E_COMPOSE_PROJECT отдельной тестовой базы.",
   }, async () => {
-    assert.ok(project);
     const legacy = await read<Proposal>(await author.send("/risks", "POST", fields), 201, "createRisk");
     const legacyPath = `/risks/${legacy.riskId}`;
     const legacyProposal = `${legacyPath}/proposals/${legacy.versionId}`;
@@ -483,14 +772,7 @@ async function checkProposalReview(t: TestContext, { admin, author, reviewer, te
     }
     const sent = await legacyAction(author, "submit", legacy.revision);
     const returned = await legacyAction(reviewer, "return", sent.revision, "Историческое замечание");
-    assert.match(legacy.versionId, /^[0-9a-f-]{36}$/);
-    // Reproduce the database state of a submission made before the snapshot migration.
-    const deleted = execFileSync("docker", ["compose", "-p", project, "-f", "compose.yaml", "exec", "-T", "db",
-      "psql", "-U", "risk_register", "-d", "risk_register", "-v", "ON_ERROR_STOP=1", "-Atq", "-c",
-      `DELETE FROM risk_proposal_submission_snapshots s USING risk_events e
-       WHERE s.submit_event_id = e.id AND e.version_id = '${legacy.versionId}' RETURNING e.id`],
-    { cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8" });
-    assert.match(deleted.trim(), /^[1-9][0-9]*$/);
+    removeSubmissionSnapshot(legacy.versionId);
     const saved = await read<Proposal>(await author.send(`${legacyPath}/draft`, "PATCH", {
       versionId: legacy.versionId, expectedRevision: returned.revision,
       fields: { title: "Автор дорабатывает старое предложение" }, responseDraft: "Ответ на старое замечание",
@@ -500,6 +782,7 @@ async function checkProposalReview(t: TestContext, { admin, author, reviewer, te
     assert.equal(historical.latestSubmission, null);
     assert.equal(historical.comparison, null);
     assert.equal(historical.editableFields, undefined);
+    assert.equal("reviewFields" in historical, false);
     assert.equal(historical.responseDraft, undefined);
     assert.equal(historical.events.at(-1)?.comment, "Историческое замечание");
     assert.equal((await details(author, legacyProposal)).editableFields?.title, "Автор дорабатывает старое предложение");

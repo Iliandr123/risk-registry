@@ -128,6 +128,10 @@ td small, th small, .badge + small, .account-row small { display: block; margin-
 .details { display: grid; gap: .85rem; }
 .details dt { font-size: .8rem; font-weight: 600; color: var(--muted); margin-bottom: .25rem; }
 .details dd, .timeline p { white-space: pre-wrap; }
+.description-chain { padding: .85rem; border: 1px solid var(--line); border-radius: 8px; background: #f8fafb; }
+.description-chain dd { line-height: 1.45; }
+.description-chain textarea { font-weight: 400; line-height: 1.45; }
+.description-chain textarea::placeholder { color: var(--muted); opacity: 1; }
 .detail-metrics { background: #f3f7f7; border-radius: 8px; padding: .85rem; display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
 .assessment { display: flex; flex-wrap: wrap; gap: .55rem 1.2rem; color: var(--muted); font-size: .86rem; }
 .disclosure { border: 1px solid var(--line); border-radius: 8px; padding: .7rem .9rem; }
@@ -150,6 +154,7 @@ td small, th small, .badge + small, .account-row small { display: block; margin-
 
 @media (max-width: 660px) {
   .filters, .form-grid { grid-template-columns: 1fr; }
+  .description-chain textarea { min-height: 7.5rem; }
   .review-filter { grid-column: auto; }
   .active-filters button { justify-self: stretch; }
   .nav-link { padding: .45rem .58rem; }

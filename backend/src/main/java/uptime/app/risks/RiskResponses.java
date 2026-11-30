@@ -63,7 +63,7 @@ final class RiskResponses {
                    RiskGroup group, int likelihood,
                    int impact, Priority priority, RiskState riskState, Assessment assessment, boolean hasOpenDraft) {}
 
-    record Snapshot(UUID versionId, String title, String cause, String possibleEvent, String productConsequences,
+    record Snapshot(UUID versionId, String title, String trigger, String immediateEffect, String userOrProductImpact, String loss,
                     int likelihood, int impact, Priority priority, String decisionNote,
                     String trackerUrl, RiskState riskState, String closureReason) {}
 

@@ -2,10 +2,11 @@
 
 import { useCallback, useMemo, useState, type FormEvent } from "react";
 import { Accounts } from "./accounts";
-import { ApiError, createApi, errorMessage, type Account, type Api, type RiskGroup } from "./api";
+import { ApiError, createApi, errorMessage, type Account, type Api, type McpTokenStatus, type RiskGroup } from "./api";
+import { McpTokenSettings } from "./mcp-token-settings";
 import { RiskGroups } from "./risk-groups";
 import { Register, type InitialRegister } from "./register";
-import { sections, type View } from "./navigation";
+import { sections, viewHref, type View } from "./navigation";
 import { UnsavedChanges, useConfirmDiscard } from "./unsaved-changes";
 
 type Session = Account | "password" | "guest" | null;
@@ -17,6 +18,7 @@ export type InitialPage = {
   retry?: boolean;
   accounts?: Account[];
   groups?: RiskGroup[];
+  mcpToken?: McpTokenStatus;
   register?: InitialRegister;
 };
 
@@ -77,8 +79,8 @@ function Workspace({ initial }: { initial: InitialPage }) {
         <nav aria-label="Разделы реестра">
           {sections.filter(({ id }) => (id !== "review" || session.isReviewer)
             && (id !== "accounts" || session.isAdmin)).map(({ id, label, icon }) => (
-              <a key={id} className={view === id ? "nav-link selected" : "nav-link"}
-                aria-current={view === id ? "page" : undefined} href={`/?view=${id}`}>
+              <a key={id} className={view === id || (view === "password" && id === "profile") ? "nav-link selected" : "nav-link"}
+                aria-current={view === id ? "page" : undefined} href={viewHref(id)}>
                 <span aria-hidden="true">{icon}</span>{label}
               </a>
             ))}
@@ -98,10 +100,17 @@ function Workspace({ initial }: { initial: InitialPage }) {
           initialAccounts={initial.accounts} onSessionRevoked={endSession} />}
         {view === "groups" && initial.groups && <RiskGroups api={api} canManage={session.isAdmin}
           initialGroups={initial.groups} />}
+        {view === "profile" && <>
+          <header className="page-header">
+            <h1>Профиль</h1>
+            <a href={viewHref("password")}>Сменить пароль</a>
+          </header>
+          {initial.mcpToken && <McpTokenSettings api={api} initial={initial.mcpToken} />}
+        </>}
         {view === "password" && <div className="panel form-panel">
           <PasswordForm api={api} onSuccess={() => window.location.replace(new URL("/", window.location.href))} />
         </div>}
-        {view !== "accounts" && view !== "groups" && view !== "password" && initial.register && <Register initial={initial.register} api={api} account={session}
+        {view !== "accounts" && view !== "groups" && view !== "profile" && view !== "password" && initial.register && <Register initial={initial.register} api={api} account={session}
           view={view} onViewChange={setView} label={sections.find(({ id }) => id === view)!.label} />}
       </main>
     </div>

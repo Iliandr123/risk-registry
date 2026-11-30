@@ -21,6 +21,7 @@ services:
       SPRING_DATASOURCE_USERNAME: risk_register
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       RISK_REGISTER_TEAM_TIME_ZONE: ${RISK_REGISTER_TEAM_TIME_ZONE:-UTC}
+      RISK_REGISTER_PUBLIC_URL: ${RISK_REGISTER_PUBLIC_URL:-https://localhost:3000/}
     depends_on:
       db:
         condition: service_healthy

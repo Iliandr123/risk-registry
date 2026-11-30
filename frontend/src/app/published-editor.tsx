@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { ApiError, errorMessage, type Account, type Api, type Fields, type PublishedRisk, type PublishedRiskUpdate } from "./api";
-import { dateLabel, FieldEditor } from "./risk-fields";
+import { dateLabel, descriptionLabels, FieldEditor } from "./risk-fields";
 import { RiskFormField, useRiskFormErrors } from "./risk-form";
 import { useUnsavedChanges } from "./unsaved-changes";
 
@@ -8,9 +8,7 @@ type Field = keyof PublishedRiskUpdate["fields"];
 
 export const publishedFieldLabels: Record<Field, string> = {
   title: "Название",
-  cause: "Причина",
-  possibleEvent: "Возможное событие",
-  productConsequences: "Последствия для продукта",
+  ...descriptionLabels,
   likelihood: "Вероятность",
   impact: "Влияние",
   decisionNote: "Решение и меры",

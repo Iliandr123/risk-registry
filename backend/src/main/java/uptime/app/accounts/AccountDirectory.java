@@ -5,6 +5,7 @@ import java.util.UUID;
 
 public interface AccountDirectory {
     Optional<Member> findMember(String sessionToken);
+    Optional<Member> findMcpMember(String token);
 
     void requireSessionCsrf(String sessionToken, String csrfToken);
 

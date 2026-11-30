@@ -21,11 +21,11 @@ class RiskStore {
             """;
     private static final String VERSIONS = "SELECT v.*, " + SUBMITTED + " AS submitted FROM risk_versions v ";
     private static final String FIELD_VALUES = """
-            :title, :cause, :possibleEvent, :consequences, :likelihood, :impact,
+            :title, :trigger, :immediateEffect, :userOrProductImpact, :loss, :likelihood, :impact,
             :note, :url, :state, :reason
             """;
     private static final String FIELD_COLUMNS = """
-            title, cause, possible_event, product_consequences, likelihood, impact,
+            title, trigger, immediate_effect, user_or_product_impact, loss, likelihood, impact,
             decision_note, tracker_url, risk_state, closure_reason
             """;
 
@@ -56,6 +56,8 @@ class RiskStore {
                         Participant assignee, RiskGroup group) {}
 
     record ReviewRow(RiskVersion version, boolean published, RiskGroup group) {}
+
+    record OpenProposalRow(RiskVersion version, long occurrenceSetRevision) {}
 
     record Event(long id, UUID versionId, UUID actorId, EventAction action, OffsetDateTime occurredAt, String comment,
                  UUID previousAssigneeId, UUID newAssigneeId, boolean firstPublicationWithGroupHistory,
@@ -119,6 +121,31 @@ class RiskStore {
     List<RiskVersion> proposals(UUID authorId) {
         return jdbc.sql(VERSIONS + "WHERE v.author_id = ? AND v.status <> 'APPROVED' ORDER BY v.risk_id, v.id")
                 .param(authorId).query(RiskStore::version).list();
+    }
+
+    List<OpenProposalRow> firstProposalsPage(UUID authorId, UUID groupId, UUID after, int limit) {
+        return jdbc.sql("""
+                SELECT v.*, r.occurrence_set_revision, v.status <> 'DRAFT' AS submitted
+                FROM risk_versions v JOIN risks r ON r.id = v.risk_id
+                WHERE r.published_version_id IS NULL AND v.author_id = :authorId AND
+                """ + OPEN + """
+                  AND v.proposed_group_id IS NOT DISTINCT FROM :groupId::uuid
+                  AND (:after::uuid IS NULL OR r.id > :after)
+                ORDER BY r.id LIMIT :limit
+                """).param("authorId", authorId).param("groupId", groupId).param("after", after).param("limit", limit)
+                .query((row, index) -> new OpenProposalRow(version(row, index), row.getLong("occurrence_set_revision")))
+                .list();
+    }
+
+    List<RiskVersion> activeSnapshotsPage(UUID groupId, UUID after, int limit) {
+        return jdbc.sql("""
+                SELECT v.*, true AS submitted
+                FROM risks r JOIN risk_versions v ON (v.risk_id, v.id) = (r.id, r.published_version_id)
+                WHERE v.risk_state = 'ACTIVE' AND r.group_id IS NOT DISTINCT FROM :groupId::uuid
+                  AND (:after::uuid IS NULL OR r.id > :after)
+                ORDER BY r.id LIMIT :limit
+                """).param("groupId", groupId).param("after", after).param("limit", limit)
+                .query(RiskStore::version).list();
     }
 
     List<ReviewRow> reviewQueue() {
@@ -277,16 +304,17 @@ class RiskStore {
     }
 
     private static JdbcClient.StatementSpec bindFields(JdbcClient.StatementSpec query, DraftFields fields) {
-        return query.param("title", fields.title()).param("cause", fields.cause())
-                .param("possibleEvent", fields.possibleEvent()).param("consequences", fields.productConsequences())
+        return query.param("title", fields.title()).param("trigger", fields.trigger())
+                .param("immediateEffect", fields.immediateEffect()).param("userOrProductImpact", fields.userOrProductImpact())
+                .param("loss", fields.loss())
                 .param("likelihood", fields.likelihood()).param("impact", fields.impact())
                 .param("note", fields.decisionNote()).param("url", fields.trackerUrl())
                 .param("state", fields.riskState().name()).param("reason", fields.closureReason());
     }
 
     private static RiskVersion version(ResultSet row, int index) throws SQLException {
-        var fields = new DraftFields(row.getString("title"), row.getString("cause"), row.getString("possible_event"),
-                row.getString("product_consequences"), row.getObject("likelihood", Integer.class),
+        var fields = new DraftFields(row.getString("title"), row.getString("trigger"), row.getString("immediate_effect"),
+                row.getString("user_or_product_impact"), row.getString("loss"), row.getObject("likelihood", Integer.class),
                 row.getObject("impact", Integer.class), row.getString("decision_note"), row.getString("tracker_url"),
                 RiskState.valueOf(row.getString("risk_state")), row.getString("closure_reason"));
         return new RiskVersion(uuid(row, "risk_id"), uuid(row, "id"), uuid(row, "author_id"),

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import next from "next";
 import { chromium, type Browser } from "playwright-core";
 import type {
-  Account, Proposal, ProposalDetails, PublishedRisk, RiskGroup, RiskHistory, RiskList, RiskOccurrence, RiskOccurrencePage,
+  Account, McpTokenStatus, Proposal, ProposalDetails, PublishedRisk, RiskGroup, RiskHistory, RiskList, RiskOccurrence, RiskOccurrencePage,
 } from "../src/app/api";
 import { contractBackend, type Exchange } from "./contract-backend.ts";
 
@@ -31,8 +31,8 @@ const published: PublishedRisk = {
   snapshot: {
     versionId, title, likelihood: 4, impact: 10,
     priority: { score: 40, category: "HIGH", criticalImpact: true },
-    riskState: "ACTIVE", cause: "Ручные операции", possibleEvent: "Очередь растёт",
-    productConsequences: "Клиенты ждут ответа",
+    riskState: "ACTIVE", trigger: "Ручные операции", immediateEffect: "Очередь растёт",
+    userOrProductImpact: "Клиенты ждут ответа", loss: null,
   },
   assessment: { date: "2026-03-31", manualReviewDate: null, reviewDueDate: "2026-06-30", reviewRequired: true },
 };
@@ -47,11 +47,17 @@ const list: RiskList = {
 const firstProposal: Proposal = {
   riskId, versionId, revision: 3, status: "IN_REVIEW", kind: "FIRST", author: participant,
   fields: {
-    title, likelihood: 4, impact: 10, riskState: "ACTIVE", cause: "Ручные операции",
-    possibleEvent: "Очередь растёт", productConsequences: "Клиенты ждут ответа",
+    title, likelihood: 4, impact: 10, riskState: "ACTIVE", trigger: "Ручные операции",
+    immediateEffect: "Очередь растёт", userOrProductImpact: "Клиенты ждут ответа", loss: null,
     trackerUrl: null, decisionNote: null, closureReason: null, groupId: null,
   },
 };
+const descriptionPrompts = [
+  "Что может произойти и при каких условиях? Какой части продукта это касается?",
+  "Что сразу нарушится в работе системы или процесса, если это произойдёт?",
+  "Что изменится для пользователей или продукта? Какое действие станет недоступно, усложнится или даст результат позже?",
+  "Кто и что потеряет? Опишите потери словами и добавьте масштаб, если он известен.",
+];
 const history: RiskHistory = { riskId, publishedVersions: [{ ...published.snapshot, owner: null }], events: [] };
 const path = { id: riskId };
 const submissionId = "eeeeeeee-1111-4111-8111-111111111111";
@@ -159,6 +165,112 @@ test("компоненты пилота через сервер Next.js и ко�
     await page.getByRole("tabpanel", { name, exact: true }).waitFor();
   }
 
+  await t.test("профиль управляет MCP-токеном и показывает секрет только после выпуска", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const page = await signedInPage(browser);
+      page.setDefaultTimeout(10_000);
+      const directory = process.env.PILOT_MCP_SCREENSHOTS;
+      if (directory) await mkdir(directory, { recursive: true });
+      const screenshot = async (name: string) => {
+        if (directory) await page.screenshot({ path: join(directory, name), fullPage: true });
+      };
+      const profileUrl = base + "/?view=profile";
+      const expiresAt = "2026-12-29T12:34:56Z";
+      const replacementExpiry = "2026-12-30T11:22:33Z";
+      const secret = "example-only-mcp-token-for-component-tests";
+      const replacementSecret = "example-only-replacement-mcp-token";
+      const absent = { status: "ABSENT", expiresAt: null } satisfies McpTokenStatus;
+      const active = { status: "ACTIVE", expiresAt } satisfies McpTokenStatus;
+      const expired = { status: "EXPIRED", expiresAt: occurredAt } satisfies McpTokenStatus;
+      const profile = (status: McpTokenStatus, context = cookie): Exchange[] => [
+        { operation: "getProfile", cookie: context, status: 200, reply: account },
+        { operation: "getMcpTokenStatus", cookie: context, status: 200, reply: status },
+      ];
+      const issue = page.getByRole("button", { name: "Выпустить токен", exact: true });
+      const reissue = page.getByRole("button", { name: "Перевыпустить токен" });
+      const revoke = page.getByRole("button", { name: "Отозвать токен" });
+      const tokenRegion = page.getByRole("region", { name: "Персональный MCP-токен" });
+      const secretNotice = page.getByRole("region", { name: "Секрет нового токена" });
+      const csrfCookie = "__Host-risk_csrf=mcp-context";
+      const withCsrf = `${cookie}; ${csrfCookie}`;
+
+      backend.expect(profile(absent));
+      const html = await page.goto(profileUrl);
+      assert.match(await html!.text(), /Токена нет/);
+      await issue.waitFor();
+      assert.equal(await revoke.count(), 0);
+      await screenshot("mcp-token-absent.png");
+
+      const csrfError = { code: "CSRF_REJECTED", message: "CSRF-проверка не прошла." };
+      backend.expect([{ operation: "issueMcpToken", cookie, status: 403, reply: csrfError }]);
+      const rejected = await page.request.post(base + "/api/me/mcp-token");
+      assert.equal(rejected.status(), 403);
+      assert.deepEqual(await rejected.json(), csrfError);
+
+      backend.expect([
+        { operation: "getCsrfToken", cookie, status: 200, reply: { token: "issue-csrf" },
+          setCookies: [csrfCookie + "; Path=/; Secure; SameSite=Lax"] },
+        { operation: "issueMcpToken", cookie: withCsrf, csrf: "issue-csrf", status: 201, reply: { token: secret, expiresAt } },
+      ]);
+      const issuedResponse = page.waitForResponse((response) =>
+        response.url().endsWith("/api/me/mcp-token") && response.request().method() === "POST");
+      await issue.click();
+      assert.equal((await issuedResponse).headers()["cache-control"], "no-store");
+      await secretNotice.getByText(secret, { exact: true }).waitFor();
+      await tokenRegion.getByText("Токен действует", { exact: true }).waitFor();
+      const expiry = tokenRegion.locator("time");
+      assert.equal(await expiry.getAttribute("datetime"), expiresAt);
+      assert.match(await expiry.innerText(), /29 дек\. 2026 г\., 12:34:56 UTC/);
+      await screenshot("mcp-token-issued.png");
+
+      backend.expect([{ operation: "getProfile", cookie: withCsrf, status: 200, reply: account }]);
+      await page.getByRole("link", { name: "Сменить пароль" }).click();
+      await page.getByRole("heading", { name: "Смена пароля" }).waitFor();
+      backend.expect(profile(active, withCsrf));
+      await page.getByRole("link", { name: "Профиль", exact: true }).click();
+      await reissue.waitFor();
+      assert.equal(await expiry.getAttribute("datetime"), expiresAt);
+      assert.equal(await secretNotice.count(), 0);
+      assert.doesNotMatch(await page.content(), new RegExp(secret));
+      await screenshot("mcp-token-active.png");
+
+      backend.expect([
+        { operation: "getCsrfToken", cookie: withCsrf, status: 200, reply: { token: "replace-csrf" } },
+        { operation: "issueMcpToken", cookie: withCsrf, csrf: "replace-csrf", status: 201,
+          reply: { token: replacementSecret, expiresAt: replacementExpiry } },
+      ]);
+      page.once("dialog", (dialog) => dialog.accept());
+      await reissue.click();
+      await secretNotice.getByText(replacementSecret, { exact: true }).waitFor();
+      assert.equal(await expiry.getAttribute("datetime"), replacementExpiry);
+      await page.getByRole("button", { name: "Скрыть секрет" }).click();
+      assert.equal(await secretNotice.count(), 0);
+      assert.doesNotMatch(await page.content(), new RegExp(replacementSecret));
+
+      backend.expect([
+        { operation: "getCsrfToken", cookie: withCsrf, status: 200, reply: { token: "revoke-csrf" } },
+        { operation: "revokeMcpToken", cookie: withCsrf, csrf: "revoke-csrf", status: 204 },
+      ]);
+      page.once("dialog", (dialog) => dialog.accept());
+      await revoke.click();
+      await tokenRegion.getByText("Токена нет", { exact: true }).waitFor();
+      assert.equal(await expiry.count(), 0);
+      assert.equal(await revoke.count(), 0);
+
+      backend.expect(profile(expired, withCsrf));
+      await page.reload();
+      await tokenRegion.getByText("Срок действия истёк", { exact: true }).waitFor();
+      assert.equal(await expiry.getAttribute("datetime"), expired.expiresAt);
+      await issue.waitFor();
+      assert.equal(await secretNotice.count(), 0);
+      await screenshot("mcp-token-expired.png");
+    } finally {
+      await browser.close();
+      backend.assertComplete();
+    }
+  });
+
   await t.test("карточка открывает контекст списка и сохраняет фильтры и ввод при смене вкладки", async () => {
     const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
     try {
@@ -221,8 +333,8 @@ test("компоненты пилота через сервер Next.js и ко�
       await page.getByRole("button", { name: "Редактировать", exact: true }).click();
       const name = page.getByLabel("Название *", { exact: true });
       assert.equal(await page.getByRole("tabpanel", { name: "Карточка" }).locator("dt")
-        .filter({ hasText: /^Причина$/ }).count(), 0);
-      assert.equal(await page.getByLabel("Причина *", { exact: true }).count(), 1);
+        .filter({ hasText: /^Если…$/ }).count(), 0);
+      assert.equal(await page.getByLabel("Если… *", { exact: true }).count(), 1);
       await name.fill("Несохранённое название");
       if (process.env.PILOT_PUBLISHED_SCREENSHOTS) {
         await page.evaluate(() => window.scrollTo(0, 0));
@@ -298,12 +410,13 @@ test("компоненты пилота через сервер Next.js и ко�
       const assigned = { ...published, assignee };
       const current = { ...assigned, snapshot: { ...assigned.snapshot,
         versionId: "aaaaaaaa-1111-4111-8111-111111111111", title: "Текущее название заявок",
-        decisionNote: "Текущая мера", cause: "Уточнённая причина" } };
+        decisionNote: "Текущая мера", trigger: "Уточнённая причина", immediateEffect: "Очередь удваивается" } };
       const updated = { ...current, snapshot: { ...current.snapshot,
-        versionId: "bbbbbbbb-1111-4111-8111-111111111111", title: "Уточнена обработка заявок" } };
-      const journal: RiskHistory = { ...history, events: [{
+        versionId: "bbbbbbbb-1111-4111-8111-111111111111", title: "Уточнена обработка заявок", immediateEffect: null } };
+      const journal: RiskHistory = { ...history, publishedVersions: [{ ...updated.snapshot, owner: null }], events: [{
         action: "FIELDS_UPDATED", actor: participant, occurredAt, versionId: updated.snapshot.versionId,
-        changes: [{ field: "title", previousValue: current.snapshot.title, newValue: updated.snapshot.title }],
+        changes: [{ field: "title", previousValue: current.snapshot.title, newValue: updated.snapshot.title },
+          { field: "immediateEffect", previousValue: current.snapshot.immediateEffect, newValue: null }],
       }] };
       const patch = (body: unknown, status: number, reply: unknown): Exchange[] => [
         { operation: "getCsrfToken", cookie, status: 200, reply: { token: "published-edit-csrf" } },
@@ -315,11 +428,23 @@ test("компоненты пилота через сервер Next.js и ко�
       const form = page.getByRole("form", { name: "Редактирование опубликованного риска" });
       const name = form.getByLabel("Название *", { exact: true });
       const note = form.getByLabel("Решение и меры");
+      const trigger = form.getByLabel("Если… *", { exact: true });
+      const impact = form.getByLabel("В результате… *", { exact: true });
+      const effect = form.getByLabel("То…", { exact: true });
       const save = form.getByRole("button", { name: "Сохранить изменения" });
       await name.fill(updated.snapshot.title);
       await note.fill("Мой вариант меры");
+      await effect.fill("");
+      await trigger.fill(" ");
+      await impact.fill("");
+      await save.click();
+      await form.locator('textarea[name="trigger"][aria-invalid="true"]:focus').waitFor();
+      assert.equal(await impact.getAttribute("aria-invalid"), "true");
+      assert.equal(await name.inputValue(), updated.snapshot.title);
+      await trigger.fill(assigned.snapshot.trigger!);
+      await impact.fill(assigned.snapshot.userOrProductImpact!);
       const originalRequest = { expectedPublishedVersionId: versionId,
-        fields: { title: updated.snapshot.title, decisionNote: "Мой вариант меры" } };
+        fields: { title: updated.snapshot.title, decisionNote: "Мой вариант меры", immediateEffect: null } };
       backend.expect(patch(originalRequest, 400, { code: "INVALID_REQUEST", message: "Проверьте поля риска." }));
       await save.click();
       await form.getByRole("alert").getByText("Проверьте поля риска.").waitFor();
@@ -334,9 +459,12 @@ test("компоненты пилота через сервер Next.js и ко�
       const comparison = form.getByRole("region", { name: "Сверка полей" });
       await comparison.getByText("Текущее значение · Текущая мера").waitFor();
       await comparison.getByText("Ваш ввод · Мой вариант меры").waitFor();
+      const effectComparison = comparison.locator("dl > div").filter({ has: page.getByText("То…", { exact: true }) });
+      await effectComparison.getByText("Ваш ввод · Не указано", { exact: true }).waitFor();
+      await effectComparison.getByText("Текущее значение · Очередь удваивается", { exact: true }).waitFor();
       assert.equal(await name.inputValue(), updated.snapshot.title);
       assert.equal(await save.isDisabled(), true);
-      assert.equal(await form.getByLabel("Причина *", { exact: true }).inputValue(), current.snapshot.cause);
+      assert.equal(await form.getByLabel("Если… *", { exact: true }).inputValue(), current.snapshot.trigger);
       const screenshots = process.env.PILOT_PUBLISHED_SCREENSHOTS;
       if (screenshots) {
         await mkdir(screenshots, { recursive: true });
@@ -347,7 +475,8 @@ test("компоненты пилота через сервер Next.js и ко�
       assert.equal(await note.inputValue(), "Текущая мера");
       await form.getByRole("button", { name: "Подтвердить сверку" }).click();
       backend.expect([
-        ...patch({ expectedPublishedVersionId: current.snapshot.versionId, fields: { title: updated.snapshot.title } }, 200, updated),
+        ...patch({ expectedPublishedVersionId: current.snapshot.versionId,
+          fields: { title: updated.snapshot.title, immediateEffect: null } }, 200, updated),
         { operation: "getRiskHistory", path, cookie, status: 200, reply: journal },
         { operation: "listParticipants", cookie, status: 200, reply: [participant] },
         { operation: "listRisks", query, cookie, status: 200, reply: {
@@ -358,6 +487,10 @@ test("компоненты пилота через сервер Next.js и ко�
       await page.getByRole("heading", { name: updated.snapshot.title, exact: true }).waitFor();
       await openTab(page, "История");
       await page.getByText(`${current.snapshot.title} → ${updated.snapshot.title}`, { exact: true }).waitFor();
+      await page.getByText("Очередь удваивается → Не указано", { exact: true }).waitFor();
+      const snapshot = page.locator("details").filter({ hasText: `Версия 1 · ${updated.snapshot.title}` });
+      await snapshot.locator("summary").click();
+      await snapshot.getByText(descriptionPrompts[1], { exact: true }).waitFor();
       assert.equal(await form.count(), 0);
       assert.equal(new URL(page.url()).searchParams.get("q"), query.q);
       backend.assertComplete();
@@ -856,6 +989,224 @@ test("компоненты пилота через сервер Next.js и ко�
     }
   });
 
+  await t.test("правки доступны только активному ревьюеру первого предложения на ревью", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const reviewer = { ...account, isReviewer: true };
+      const cases = [
+        { profile: account, proposal: firstProposal },
+        { profile: reviewer, proposal: { ...firstProposal, status: "RETURNED" as const } },
+        { profile: reviewer, proposal: { ...firstProposal, status: "APPROVED" as const } },
+        { profile: reviewer, proposal: { ...firstProposal, kind: "EDIT" as const,
+          fields: { ...firstProposal.fields, riskState: "REMOVED" as const, closureReason: "Риск снят" } } },
+      ];
+      for (const { profile, proposal } of cases) {
+        backend.expect([
+          ...pageExchanges(profile, { view: "mine", items: [] }),
+          ...cardExchanges(proposal.kind === "EDIT" ? published : null, proposal, history),
+        ]);
+        const page = await signedInPage(browser);
+        await page.goto(`${base}/?view=mine&risk=${riskId}&version=${versionId}`);
+        const card = page.getByRole("tabpanel", { name: "Карточка" });
+        await card.getByText("Автор · " + participant.displayName).waitFor();
+        assert.equal(await card.getByRole("button", { name: "Внести правки" }).count(), 0);
+        backend.assertComplete();
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await t.test("ревьюер правит собственное предложение на месте и открывает опубликованный риск", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const page = await signedInPage(browser);
+      const reviewer = { ...account, isReviewer: true };
+      const proposal = { ...firstProposal, fields: { ...firstProposal.fields,
+        loss: "Дольше обрабатываем заявки", decisionNote: "Следим за очередью", trackerUrl: "https://example.test/issues/12" } };
+      const updatedTitle = "Очередь заявок растёт при ручной обработке";
+      const priority = { score: 50, category: "HIGH" as const, criticalImpact: true };
+      const snapshot = { ...published.snapshot, title: updatedTitle, loss: null, likelihood: 5, priority };
+      backend.expect([
+        ...pageExchanges(reviewer, { view: "review", items: [{ ...proposal, group: null }] }),
+        ...cardExchanges(null, proposal, history),
+        { operation: "getCsrfToken", cookie, status: 200, reply: { token: "review-edits-csrf" } },
+        { operation: "actOnRiskDraft", path: { ...path, action: "approve" }, cookie, csrf: "review-edits-csrf",
+          body: { versionId, expectedRevision: 3, reviewEdits: { title: updatedTitle, loss: null, likelihood: 5 } },
+          status: 200, reply: { riskId, versionId, revision: 4, status: "APPROVED" } },
+        { operation: "listRisks", query: { view: "review" }, cookie, status: 200, reply: { view: "review", items: [] } },
+        { operation: "listParticipants", cookie, status: 200, reply: [participant] },
+        ...cardExchanges({ ...published, snapshot }, null, { ...history, publishedVersions: [{ ...snapshot, owner: null }] }),
+      ]);
+      await page.goto(`${base}/?view=review&risk=${riskId}&version=${versionId}`);
+      const card = page.getByRole("tabpanel", { name: "Карточка" });
+      const input = (name: string) => card.locator(`[name="${name}"]`);
+      const edit = card.getByRole("button", { name: "Внести правки" });
+      const approve = card.getByRole("button", { name: "Утвердить", exact: true });
+      await edit.click();
+      const { title: originalTitle, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact } = proposal.fields;
+      for (const [name, value] of Object.entries({ title: originalTitle, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact })) {
+        assert.equal(await input(name).inputValue(), String(value));
+      }
+      for (const name of ["groupId", "decisionNote", "trackerUrl", "riskState", "closureReason"]) {
+        assert.equal(await input(name).count(), 0);
+      }
+      assert.equal(await approve.count(), 0);
+      await input("title").fill("Отменённый ввод");
+      await card.getByRole("button", { name: "Отмена", exact: true }).click();
+      await approve.waitFor();
+      await card.getByRole("heading", { name: originalTitle ?? "" }).waitFor();
+      await edit.click();
+      assert.equal(await input("title").inputValue(), originalTitle);
+      await input("title").fill(updatedTitle);
+      await input("loss").fill("");
+      await input("likelihood").fill("5");
+      await card.getByText("50 · Высокий", { exact: true }).waitFor();
+      await card.getByText("Критические последствия", { exact: true }).waitFor();
+      const screenshots = process.env.PILOT_REVIEW_EDITS_SCREENSHOTS;
+      if (screenshots) {
+        await mkdir(screenshots, { recursive: true });
+        await card.screenshot({ path: join(screenshots, "review-edits.png") });
+      }
+      await card.getByRole("button", { name: "Утвердить с правками" }).click();
+      await page.getByText("Версия утверждена.", { exact: true }).waitFor();
+      await card.getByRole("heading", { name: updatedTitle }).waitFor();
+      await card.getByText("50 · Высокий", { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).searchParams.get("version"), null);
+      backend.assertComplete();
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await t.test("правки ревьюера сохраняются при отказе и сбрасываются после подтверждения обновления", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const page = await signedInPage(browser);
+      const reviewer = { ...account, isReviewer: true };
+      const review: RiskList = { view: "review", items: [{ ...firstProposal, group: null }] };
+      const url = `${base}/?view=review&risk=${riskId}&version=${versionId}`;
+      backend.expect([...pageExchanges(reviewer, review), ...cardExchanges(null, firstProposal, history)]);
+      await page.goto(url);
+      const card = page.getByRole("tabpanel", { name: "Карточка" });
+      const name = card.locator('input[name="title"]');
+      const likelihood = card.locator('input[name="likelihood"]');
+      const approve = card.getByRole("button", { name: "Утвердить с правками" });
+      const reload = card.getByRole("button", { name: "Обновить карточку" });
+      async function declineDiscard(action: () => Promise<unknown>, type: "beforeunload" | "confirm") {
+        const warning = page.waitForEvent("dialog", { timeout: 4_000 }).then(async (dialog) => {
+          await dialog.dismiss();
+          return dialog.type();
+        });
+        const [actualType] = await Promise.all([warning, action()]);
+        assert.equal(actualType, type);
+      }
+
+      await card.getByRole("button", { name: "Внести правки" }).click();
+      await name.fill("");
+      await declineDiscard(() => page.evaluate(() => window.location.reload()), "beforeunload");
+      assert.equal(await name.inputValue(), "");
+      await likelihood.fill("5");
+      await approve.click();
+      await card.locator('input[name="title"][aria-invalid="true"]:focus').waitFor();
+      await card.getByText("Заполните это поле.", { exact: true }).waitFor();
+      assert.equal(await likelihood.inputValue(), "5");
+      backend.assertComplete();
+
+      const editedTitle = "Название, согласованное на ревью";
+      await name.fill(editedTitle);
+      const csrf: Exchange = { operation: "getCsrfToken", cookie, status: 200, reply: { token: "review-errors-csrf" } };
+      const approval = { operation: "actOnRiskDraft" as const, path: { ...path, action: "approve" },
+        cookie, csrf: "review-errors-csrf",
+        body: { versionId, expectedRevision: 3, reviewEdits: { title: editedTitle, likelihood: 5 } } };
+      const fieldError = "Уточните формулировку названия.";
+      backend.expect([csrf, { ...approval, status: 400, reply: {
+        code: "INVALID_REQUEST", message: "Проверьте поля риска.",
+        fieldErrors: { likelihood: "Проверьте вероятность.", title: fieldError },
+      } }]);
+      await approve.click();
+      await card.getByRole("alert").filter({ hasText: "Проверьте поля риска." }).waitFor();
+      await card.locator('input[name="title"][aria-invalid="true"]:focus').waitFor();
+      await card.getByText(fieldError, { exact: true }).waitFor();
+      assert.equal(await name.inputValue(), editedTitle);
+      assert.equal(await likelihood.inputValue(), "5");
+      backend.assertComplete();
+
+      const approveUrl = `**/api/risks/${riskId}/draft/approve`;
+      backend.expect([csrf]);
+      await page.route(approveUrl, (route) => route.abort(), { times: 1 });
+      await approve.click();
+      await card.getByRole("alert").filter({ hasText: "Результат утверждения неизвестен." }).waitFor({ timeout: 4_000 });
+      await reload.waitFor();
+      assert.equal(await name.inputValue(), editedTitle);
+      assert.equal(await likelihood.inputValue(), "5");
+      backend.assertComplete();
+
+      const conflict = "Предложение уже изменилось.";
+      backend.expect([csrf, { ...approval, status: 409, reply: { code: "RISK_CONFLICT", message: conflict } }]);
+      await approve.click();
+      await card.getByRole("alert").filter({ hasText: conflict }).waitFor();
+      assert.equal(await approve.isDisabled(), true);
+      assert.equal(await name.inputValue(), editedTitle);
+      assert.equal(await likelihood.inputValue(), "5");
+      backend.assertComplete();
+
+      const screenshots = process.env.PILOT_REVIEW_EDITS_SCREENSHOTS;
+      if (screenshots) {
+        await mkdir(screenshots, { recursive: true });
+        await card.screenshot({ path: join(screenshots, "review-edits-conflict.png") });
+      }
+      await declineDiscard(() => page.getByRole("link", { name: "← К списку" }).click(), "beforeunload");
+      await declineDiscard(() => reload.click(), "confirm");
+      assert.equal(await name.inputValue(), editedTitle);
+      assert.equal(await page.url(), url);
+      backend.assertComplete();
+
+      const returned: Proposal = { ...firstProposal, status: "RETURNED", revision: 4 };
+      backend.expect([
+        ...cardExchanges(null, returned, history),
+        { operation: "listParticipants", cookie, status: 200, reply: [participant] },
+        { operation: "listRisks", query: { view: "review" }, cookie, status: 200, reply: { view: "review", items: [] } },
+      ]);
+      page.once("dialog", (dialog) => dialog.accept());
+      await reload.click();
+      await card.getByText("Статус · Возвращено", { exact: true }).waitFor();
+      assert.equal(await name.inputValue(), title);
+      assert.equal(await approve.count(), 0);
+      assert.equal(await reload.count(), 0);
+      assert.equal(await page.url(), url);
+      await page.waitForLoadState("networkidle");
+      backend.assertComplete();
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await t.test("форма старого предложения без снимка заполняется из reviewFields", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const page = await signedInPage(browser);
+      const reviewer = { ...account, ...replacement, isReviewer: true };
+      const reviewFields = { title: "Риск до миграции", trigger: "Условия сбоя", immediateEffect: null,
+        userOrProductImpact: "Запросы недоступны", loss: "Потеря времени", likelihood: 2, impact: 3 };
+      backend.expect([
+        ...pageExchanges(reviewer, { view: "review", items: [{ ...firstProposal, group: null }] }),
+        ...cardExchanges(null, firstProposal, history, undefined, true, { latestSubmission: null, reviewFields }),
+      ]);
+      await page.goto(`${base}/?view=review&risk=${riskId}&version=${versionId}`);
+      const card = page.getByRole("tabpanel", { name: "Карточка" });
+      await card.getByRole("button", { name: "Внести правки" }).click();
+      for (const [name, value] of Object.entries(reviewFields)) {
+        assert.equal(await card.locator(`[name="${name}"]`).inputValue(), String(value ?? ""));
+      }
+      await card.getByText("6 · Низкий", { exact: true }).waitFor();
+      backend.assertComplete();
+    } finally {
+      await browser.close();
+    }
+  });
+
   await t.test("автор отправляет предложение с группой или без неё, ревьюер открывает опубликованную карточку", async () => {
     const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
     try {
@@ -925,16 +1276,24 @@ test("компоненты пилота через сервер Next.js и ко�
       const page = await signedInPage(browser);
       const journal = { ...history, publishedVersions: [] };
       const draft: Proposal = { ...firstProposal, status: "DRAFT", revision: 1,
-        fields: { ...firstProposal.fields, title: null, cause: null } };
+        fields: { ...firstProposal.fields, title: null, trigger: null, immediateEffect: null, userOrProductImpact: null } };
       const mine = { view: "mine", items: [draft] } as const satisfies RiskList;
       backend.expect([...pageExchanges(account, mine), ...cardExchanges(null, draft, journal)]);
       await page.goto(`${base}/?view=mine&risk=${riskId}&version=${versionId}`);
       const name = page.getByLabel("Название *", { exact: true });
-      const cause = page.getByLabel("Причина *", { exact: true });
+      const trigger = page.getByLabel("Если… *", { exact: true });
+      const effect = page.getByLabel("То…", { exact: true });
+      const impact = page.getByLabel("В результате… *", { exact: true });
+      const loss = page.getByLabel("Тогда…", { exact: true });
       const likelihood = page.getByLabel("Вероятность *", { exact: true });
       const tracker = page.getByLabel("Ссылка на трекер", { exact: true });
       const submit = page.getByRole("button", { name: "Отправить на ревью" });
       const save = page.getByRole("button", { name: "Сохранить черновик" });
+      for (const [index, field] of [trigger, effect, impact, loss].entries()) {
+        assert.equal(await field.evaluate((element) => element.tagName), "TEXTAREA");
+        assert.equal(await field.getAttribute("placeholder"), descriptionPrompts[index]);
+        assert.equal(await field.evaluate((element) => element.matches(":placeholder-shown")), true);
+      }
       async function checkError(field: typeof name, message: string) {
         assert.equal(await field.getAttribute("aria-invalid"), "true");
         const descriptions = (await field.getAttribute("aria-describedby"))?.split(" ") ?? [];
@@ -946,7 +1305,10 @@ test("компоненты пилота через сервер Next.js и ко�
       await page.locator('input[aria-invalid="true"]:focus').waitFor({ timeout: 4_000 });
       assert.ok(await name.evaluate((field) => document.activeElement === field));
       await checkError(name, "Заполните это поле.");
-      await checkError(cause, "Заполните это поле.");
+      await checkError(trigger, "Заполните это поле.");
+      await checkError(impact, "Заполните это поле.");
+      assert.equal(await effect.getAttribute("aria-invalid"), null);
+      assert.equal(await loss.getAttribute("aria-invalid"), null);
       await name.fill(title);
       await likelihood.fill("11");
       await tracker.fill("некорректная ссылка");
@@ -972,7 +1334,7 @@ test("компоненты пилота через сервер Next.js и ко�
       await checkError(name, "Уточните название.");
       assert.ok(await name.evaluate((field) => document.activeElement === field));
       assert.equal(await name.inputValue(), title);
-      assert.equal(await cause.inputValue(), "");
+      assert.equal(await trigger.inputValue(), "");
       await groupScreenshot(page, "proposal-field-errors.png");
       backend.assertComplete();
 
@@ -987,7 +1349,79 @@ test("компоненты пилота через сервер Next.js и ко�
       await save.click();
       assert.equal((await refreshedCases).status(), 200);
       await page.getByRole("status").getByText("Черновик сохранён.", { exact: true }).waitFor();
-      assert.equal(await cause.inputValue(), "");
+      assert.equal(await trigger.inputValue(), "");
+      backend.assertComplete();
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await t.test("цепочка описания сохраняет подписи при вводе и показывает пустые звенья на ревью", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const author = await signedInPage(browser);
+      const journal = { ...history, publishedVersions: [] };
+      const fields = { ...firstProposal.fields, immediateEffect: null };
+      const draft: Proposal = { ...firstProposal, status: "RETURNED", revision: 4, fields };
+      const mine = { view: "mine", items: [draft] } as const satisfies RiskList;
+      backend.expect([...pageExchanges(account, mine), ...cardExchanges(null, draft, journal)]);
+      await author.goto(`${base}/?view=mine&risk=${riskId}&version=${versionId}`);
+      const loss = author.getByLabel("Тогда…", { exact: true });
+      await loss.fill("Потребуется дополнительная смена.");
+      assert.ok(await loss.locator("..").getByText("Тогда…", { exact: true }).isVisible());
+      assert.equal(await loss.evaluate((field) => field.matches(":placeholder-shown")), false);
+      const screenshots = process.env.PILOT_DESCRIPTION_SCREENSHOTS;
+      if (screenshots) {
+        await mkdir(screenshots, { recursive: true });
+        await author.getByRole("tabpanel", { name: "Карточка" }).screenshot({ path: join(screenshots, "description-form.png") });
+      }
+      await loss.fill("");
+      assert.equal(await loss.evaluate((field) => field.matches(":placeholder-shown")), true);
+
+      const submitted: Proposal = { ...draft, status: "IN_REVIEW", revision: 5 };
+      backend.expect([
+        { operation: "getCsrfToken", cookie, status: 200, reply: { token: "submit-csrf" } },
+        submissionExchange(fields, draft.revision, submissionId, 1, null),
+        { operation: "listParticipants", cookie, status: 200, reply: [participant] },
+        { operation: "listRisks", query: { view: "mine" }, cookie, status: 200, reply: { ...mine, items: [submitted] } },
+        ...cardExchanges(null, submitted, journal),
+      ]);
+      await author.getByRole("button", { name: "Отправить на ревью" }).click();
+      await author.getByText("Статус · На ревью", { exact: true }).waitFor();
+      backend.assertComplete();
+
+      const reviewer = await signedInPage(browser);
+      await reviewer.setViewportSize({ width: 375, height: 812 });
+      const reviewed = { ...submitted, fields: { ...fields, loss: "Два часа работы в неделю" } };
+      const review = { view: "review", items: [{ ...reviewed, group: null }] } as const satisfies RiskList;
+      const events = [
+        { id: "1", action: "SUBMIT", actor: participant, occurredAt, comment: null },
+        { id: "2", action: "RETURN", actor: replacement, occurredAt, comment: "Уточните условия." },
+        { id: "3", action: "SUBMIT", actor: participant, occurredAt, comment: null },
+      ] satisfies ProposalDetails["events"];
+      backend.expect([...pageExchanges({ ...account, ...replacement, isReviewer: true }, review),
+        ...cardExchanges(null, reviewed, journal, undefined, true, {
+          events, latestSubmission: { eventId: "3", fields: reviewed.fields, group: null, occurrences: [] },
+          comparison: { previousEventId: "1", currentEventId: "3", fields: [
+            { field: "immediateEffect", before: "Очередь растёт", after: null },
+            { field: "loss", before: null, after: "Два часа работы в неделю" },
+          ], addedOccurrences: [], changedOccurrences: [], removedOccurrences: [] },
+        }),
+      ]);
+      await reviewer.goto(`${base}/?view=review&risk=${riskId}&version=${versionId}`);
+      const card = reviewer.getByRole("tabpanel", { name: "Карточка" });
+      const comparison = card.getByRole("region", { name: "Сравнение отправок" });
+      const chain = card.locator("dl").filter({ has: reviewer.locator("dt").filter({ hasText: /^Если…$/ }) });
+      assert.deepEqual(await chain.locator("dt").allTextContents(), ["Если…", "То…", "В результате…", "Тогда…"]);
+      assert.deepEqual(await chain.locator("dd").allTextContents(), [
+        fields.trigger, descriptionPrompts[1], fields.userOrProductImpact, reviewed.fields.loss,
+      ]);
+      const cleared = comparison.locator("dl > div").filter({ has: reviewer.getByText("То…", { exact: true }) });
+      assert.deepEqual(await cleared.locator("dd").allTextContents(), ["До · Очередь растёт", "После · Не указано"]);
+      const added = comparison.locator("dl > div").filter({ has: reviewer.getByText("Тогда…", { exact: true }) });
+      assert.deepEqual(await added.locator("dd").allTextContents(), ["До · Не указано", "После · Два часа работы в неделю"]);
+      assert.ok(await reviewer.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      if (screenshots) await card.screenshot({ path: join(screenshots, "description-review-mobile.png") });
       backend.assertComplete();
     } finally {
       await browser.close();

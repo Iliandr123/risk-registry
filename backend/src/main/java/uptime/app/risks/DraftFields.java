@@ -2,6 +2,7 @@ package uptime.app.risks;
 
 import java.net.URI;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -10,15 +11,19 @@ import tools.jackson.databind.JsonNode;
 import uptime.app.http.ApiProblem;
 import uptime.app.risks.RiskResponses.FieldChange;
 
-record DraftFields(String title, String cause, String possibleEvent, String productConsequences,
+record DraftFields(String title, String trigger, String immediateEffect, String userOrProductImpact, String loss,
                    Integer likelihood, Integer impact, String decisionNote,
                    String trackerUrl, RiskState riskState, String closureReason) implements RiskResponses.ProposalFields {
-    private static final Set<String> NAMES = Set.of("title", "cause", "possibleEvent", "productConsequences",
+    private static final Set<String> NAMES = Set.of("title", "trigger", "immediateEffect", "userOrProductImpact", "loss",
             "likelihood", "impact", "decisionNote", "trackerUrl", "riskState", "closureReason", "groupId");
+    private static final Set<String> REVIEW_EDIT_NAMES = Set.of("title", "trigger", "immediateEffect",
+            "userOrProductImpact", "loss", "likelihood", "impact");
 
     private enum PublishedField {
-        title(DraftFields::title), cause(DraftFields::cause), possibleEvent(DraftFields::possibleEvent),
-        productConsequences(DraftFields::productConsequences), likelihood(DraftFields::likelihood),
+        title(DraftFields::title), trigger(DraftFields::trigger),
+        immediateEffect(fields -> optionalText(fields.immediateEffect())),
+        userOrProductImpact(DraftFields::userOrProductImpact), loss(fields -> optionalText(fields.loss())),
+        likelihood(DraftFields::likelihood),
         impact(DraftFields::impact), decisionNote(DraftFields::decisionNote), trackerUrl(DraftFields::trackerUrl);
 
         private final Function<DraftFields, ?> read;
@@ -31,7 +36,7 @@ record DraftFields(String title, String cause, String possibleEvent, String prod
     enum RiskState { ACTIVE, REMOVED, MATERIALIZED }
 
     static DraftFields initial() {
-        return new DraftFields(null, null, null, null, null, null, null, null, RiskState.ACTIVE, null);
+        return new DraftFields(null, null, null, null, null, null, null, null, null, RiskState.ACTIVE, null);
     }
 
     DraftFields merge(JsonNode fields) {
@@ -52,8 +57,9 @@ record DraftFields(String title, String cause, String possibleEvent, String prod
             if (state == null) {
                 throw ApiProblem.invalidRequest();
             }
-            return new DraftFields(text(fields, "title", title), text(fields, "cause", cause),
-                    text(fields, "possibleEvent", possibleEvent), text(fields, "productConsequences", productConsequences),
+            return new DraftFields(text(fields, "title", title), text(fields, "trigger", trigger),
+                    optionalPatch(fields, "immediateEffect", immediateEffect),
+                    text(fields, "userOrProductImpact", userOrProductImpact), optionalPatch(fields, "loss", loss),
                     score(fields, "likelihood", likelihood), score(fields, "impact", impact),
                     text(fields, "decisionNote", decisionNote), url, RiskState.valueOf(state),
                     text(fields, "closureReason", closureReason));
@@ -74,9 +80,16 @@ record DraftFields(String title, String cause, String possibleEvent, String prod
             }
         }
         DraftFields merged = merge(fields);
-        if (!merged.complete()) {
-            throw new ApiProblem(400, "INVALID_REQUEST", "Заполните обязательные поля риска.");
+        merged.requireComplete();
+        return merged;
+    }
+
+    DraftFields mergeReviewEdits(JsonNode fields) {
+        if (!fields.isObject() || !REVIEW_EDIT_NAMES.containsAll(fields.propertyNames())) {
+            throw ApiProblem.invalidRequest();
         }
+        DraftFields merged = merge(fields);
+        merged.requireComplete();
         return merged;
     }
 
@@ -103,7 +116,7 @@ record DraftFields(String title, String cause, String possibleEvent, String prod
     }
 
     DraftFields withCompletion(RiskState state, String reason) {
-        return new DraftFields(title, cause, possibleEvent, productConsequences, likelihood, impact,
+        return new DraftFields(title, trigger, immediateEffect, userOrProductImpact, loss, likelihood, impact,
                 decisionNote, trackerUrl, state, reason);
     }
 
@@ -120,19 +133,39 @@ record DraftFields(String title, String cause, String possibleEvent, String prod
                 .toList();
     }
 
-    private boolean complete() {
-        return !blank(title) && !blank(cause) && !blank(possibleEvent) && !blank(productConsequences)
-                && likelihood != null && impact != null;
-    }
-
     void requireComplete() {
-        if (!complete()) {
-            throw new ApiProblem(400, "INVALID_REQUEST", "Заполните обязательные поля предложения.");
+        var errors = new LinkedHashMap<String, String>();
+        String required = "Заполните это поле.";
+        if (blank(title)) {
+            errors.put("title", required);
+        }
+        if (blank(trigger)) {
+            errors.put("trigger", required);
+        }
+        if (blank(userOrProductImpact)) {
+            errors.put("userOrProductImpact", required);
+        }
+        if (likelihood == null) {
+            errors.put("likelihood", required);
+        }
+        if (impact == null) {
+            errors.put("impact", required);
+        }
+        if (!errors.isEmpty()) {
+            throw ApiProblem.invalidFields(errors);
         }
     }
 
     static boolean blank(String value) {
         return value == null || value.isBlank();
+    }
+
+    static String optionalText(String value) {
+        return blank(value) ? null : value;
+    }
+
+    private static String optionalPatch(JsonNode fields, String name, String previous) {
+        return fields.has(name) ? optionalText(text(fields, name, previous)) : previous;
     }
 
     private static String text(JsonNode fields, String name, String previous) {

@@ -8,6 +8,7 @@ type Body<Operation extends keyof operations> =
 
 export type Participant = Schemas["Participant"];
 export type Account = Schemas["Account"];
+export type McpTokenStatus = Schemas["McpTokenStatus"];
 export type AccountSettings = Required<Body<"updateAccount">>;
 export type TemporaryPassword = Schemas["TemporaryPasswordResult"];
 export type Category = Schemas["Category"];
@@ -20,6 +21,7 @@ export type Fields = Schemas["ProposalFields"];
 export type Identity = Schemas["DraftActionResult"];
 export type Proposal = Schemas["Proposal"];
 export type ProposalDetails = Schemas["RiskProposalDetails"];
+export type ReviewEdits = Schemas["RiskProposalReviewEdits"];
 export type ProposalOccurrenceSet = Schemas["RiskProposalOccurrenceSet"];
 export type ProposalSubmission = Body<"submitRiskProposal">;
 type SubmissionResult = Schemas["RiskProposalSubmissionResult"];
@@ -95,6 +97,9 @@ export function createApi(onSessionEnded: () => void, transport: (path: string, 
     signOut: () => request<void>("/session", "DELETE"),
     changePassword: (currentPassword: string, newPassword: string) =>
       request<void>("/me/password", "POST", { currentPassword, newPassword } satisfies Body<"changePassword">),
+    mcpTokenStatus: () => request<McpTokenStatus>("/me/mcp-token"),
+    issueMcpToken: () => request<Schemas["IssuedMcpToken"]>("/me/mcp-token", "POST"),
+    revokeMcpToken: () => request<void>("/me/mcp-token", "DELETE"),
     accounts: () => request<Account[]>("/admin/accounts"),
     createAccount: (fields: Body<"createAccount">) =>
       request<TemporaryPassword>("/admin/accounts", "POST", fields),
@@ -148,8 +153,9 @@ export function createApi(onSessionEnded: () => void, transport: (path: string, 
     saveDraft: ({ riskId, versionId, revision }: Identity, fields: Fields | CompletionFields, responseDraft?: string | null) =>
       request<Proposal>(`${riskPath(riskId)}/draft`, "PATCH",
         { versionId, expectedRevision: revision, fields, responseDraft } satisfies Body<"saveRiskDraft">),
-    act: (id: string, { versionId, revision }: Version, action: DraftAction, comment?: string) =>
-      request<Identity>(`${riskPath(id)}/draft/${action}`, "POST", { versionId, expectedRevision: revision, comment } satisfies Body<"actOnRiskDraft">),
+    act: (id: string, { versionId, revision }: Version, action: DraftAction, comment?: string, reviewEdits?: ReviewEdits) =>
+      request<Identity>(`${riskPath(id)}/draft/${action}`, "POST",
+        { versionId, expectedRevision: revision, comment, reviewEdits } satisfies Body<"actOnRiskDraft">),
     confirm: (id: string, expectedPublishedVersionId: string) =>
       request<PublishedRisk>(`${riskPath(id)}/assessment/confirm`, "POST", { expectedPublishedVersionId } satisfies Body<"confirmRiskAssessment">),
   };

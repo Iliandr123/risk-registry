@@ -41,17 +41,41 @@ class AccountService implements AccountDirectory {
     }
 
     Account requireWorkingAccount(String token) {
-        Account account = requireSession(token);
-        if (account.mustChangePassword()) {
-            throw ApiProblem.passwordChangeRequired();
-        }
-        return account;
+        return requireWorkingAccess(requireSession(token));
+    }
+
+    @Transactional
+    public McpToken.Status mcpTokenStatus(String session) {
+        return store.mcpTokenStatus(requireWorkingAccess(lockSession(session).account()).id());
+    }
+
+    @Transactional
+    public McpToken.Issued issueMcpToken(String session) {
+        UUID id = requireWorkingAccess(lockSession(session).account()).id();
+        String token = SessionTokens.generate();
+        var expiresAt = store.replaceMcpToken(id, SessionTokens.hash(token));
+        return new McpToken.Issued(token, expiresAt.toInstant());
+    }
+
+    @Transactional
+    public void revokeMcpToken(String session) {
+        store.deleteMcpToken(requireWorkingAccess(lockSession(session).account()).id());
     }
 
     @Override
     public Optional<Member> findMember(String token) {
-        return findSession(token).map(account -> new Member(
-                account.id(), account.isReviewer(), account.isAdmin(), account.mustChangePassword()));
+        return findSession(token).map(AccountService::member);
+    }
+
+    @Override
+    public Optional<Member> findMcpMember(String token) {
+        return SessionTokens.valid(token)
+                ? store.findMcpAccount(SessionTokens.hash(token)).map(AccountService::member)
+                : Optional.empty();
+    }
+
+    private static Member member(Account account) {
+        return new Member(account.id(), account.isReviewer(), account.isAdmin(), account.mustChangePassword());
     }
 
     @Override
@@ -86,7 +110,7 @@ class AccountService implements AccountDirectory {
         }
         UUID id = credentials.account().id();
         store.setPassword(id, passwords.encode(replacement), false);
-        store.deleteSessions(id);
+        revokeAccountAccess(id);
         return newSession(id);
     }
 
@@ -130,7 +154,7 @@ class AccountService implements AccountDirectory {
         }
         if (!updated.equals(current)) {
             store.setAccess(updated);
-            store.deleteSessions(id);
+            revokeAccountAccess(id);
         }
         return updated;
     }
@@ -141,9 +165,14 @@ class AccountService implements AccountDirectory {
         Account account = lockAccount(id).account();
         String temporary = SessionTokens.generate();
         store.setPassword(id, passwords.encode(temporary), true);
-        store.deleteSessions(id);
+        revokeAccountAccess(id);
         return new TemporaryPassword(new Account(id, account.login(), account.displayName(), account.active(),
                 account.isAdmin(), account.isReviewer(), true), temporary);
+    }
+
+    private void revokeAccountAccess(UUID id) {
+        store.deleteSessions(id);
+        store.deleteMcpToken(id);
     }
 
     private String newSession(UUID id) {
@@ -163,15 +192,18 @@ class AccountService implements AccountDirectory {
 
     private void lockAdminSession(String token) {
         store.lockAdministration();
-        Account account = lockSession(token).account();
-        if (account.mustChangePassword()) {
-            throw ApiProblem.passwordChangeRequired();
-        }
-        requireAdmin(account);
+        requireAdmin(requireWorkingAccess(lockSession(token).account()));
     }
 
     private AccountStore.Credentials lockAccount(UUID id) {
         return store.lockById(id).orElseThrow(ApiProblem::notFound);
+    }
+
+    private static Account requireWorkingAccess(Account account) {
+        if (account.mustChangePassword()) {
+            throw ApiProblem.passwordChangeRequired();
+        }
+        return account;
     }
 
     private static void requireAdmin(Account account) {

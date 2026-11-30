@@ -40,6 +40,16 @@ class AccountStore {
                 .param(tokenHash).query(AccountStore::account).optional();
     }
 
+    Optional<Account> findMcpAccount(byte[] tokenHash) {
+        return jdbc.sql("""
+                SELECT a.*
+                FROM mcp_tokens t JOIN accounts a ON a.id = t.account_id
+                WHERE t.token_hash = ? AND t.expires_at > statement_timestamp()
+                    AND a.active AND NOT a.must_change_password
+                """)
+                .param(tokenHash).query(AccountStore::account).optional();
+    }
+
     void addSession(byte[] tokenHash, UUID id, OffsetDateTime expiresAt) {
         jdbc.sql("DELETE FROM sessions WHERE expires_at <= statement_timestamp()").update();
         jdbc.sql("INSERT INTO sessions (token_hash, account_id, expires_at) VALUES (?, ?, ?)")
@@ -52,6 +62,34 @@ class AccountStore {
 
     void deleteSessions(UUID id) {
         jdbc.sql("DELETE FROM sessions WHERE account_id = ?").param(id).update();
+    }
+
+    McpToken.Status mcpTokenStatus(UUID id) {
+        return jdbc.sql("""
+                SELECT expires_at, expires_at > statement_timestamp() AS active
+                FROM mcp_tokens WHERE account_id = ?
+                """)
+                .param(id)
+                .query((row, index) -> new McpToken.Status(
+                        row.getBoolean("active") ? McpToken.State.ACTIVE : McpToken.State.EXPIRED,
+                        row.getObject("expires_at", OffsetDateTime.class).toInstant()))
+                .optional()
+                .orElseGet(() -> new McpToken.Status(McpToken.State.ABSENT, null));
+    }
+
+    OffsetDateTime replaceMcpToken(UUID id, byte[] hash) {
+        return jdbc.sql("""
+                INSERT INTO mcp_tokens (account_id, token_hash, expires_at)
+                VALUES (?, ?, statement_timestamp() + interval '720 hours')
+                ON CONFLICT (account_id) DO UPDATE
+                    SET token_hash = excluded.token_hash, expires_at = excluded.expires_at
+                RETURNING expires_at
+                """)
+                .param(id).param(hash).query(OffsetDateTime.class).single();
+    }
+
+    void deleteMcpToken(UUID id) {
+        jdbc.sql("DELETE FROM mcp_tokens WHERE account_id = ?").param(id).update();
     }
 
     void setPassword(UUID id, String hash, boolean temporary) {
