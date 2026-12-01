@@ -38,6 +38,8 @@ export default async function Page({ searchParams }: { searchParams: Promise<Que
         initial.register.card = await readCard(api, selection);
         initial.register.selection = selection;
         initial.register.tab = cardTab(query.tab);
+      } else if (view === "mine" && typeof query.focusProposal === "string") {
+        initial.register.focusProposal = query.focusProposal;
       }
     }
   } catch (error) {

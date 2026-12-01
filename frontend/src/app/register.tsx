@@ -7,6 +7,11 @@ import { AssigneeName, categories, dateLabel, PriorityBadge, proposalStatuses, r
 import { byGroupName, GroupOptions, noGroup } from "./risk-groups";
 import { useConfirmDiscard } from "./unsaved-changes";
 
+const actionableProposalStatuses = ["RETURNED", "DRAFT", "IN_REVIEW"] as const;
+const personalProposalStatuses = [...actionableProposalStatuses, "WITHDRAWN", "CLOSED"] as const;
+const proposalTitleOrder = new Intl.Collator("ru");
+const proposalTitle = (proposal: Proposal) => proposal.fields.title || "Без названия";
+
 function listedAssignees(list: RiskList) {
   return list.view === "active" || list.view === "archive"
     ? list.items.flatMap(({ assignee }) => assignee ? [[assignee.id, assignee] as const] : [])
@@ -21,6 +26,7 @@ export type InitialRegister = {
   selection?: Selection;
   card?: Card;
   tab?: CardTab;
+  focusProposal?: string;
 };
 
 export function Register({ api, account, view, onViewChange, label, initial }: {
@@ -126,6 +132,9 @@ export function Register({ api, account, view, onViewChange, label, initial }: {
   }
 
   const currentList = list.view === view ? list : null;
+  const backLink = view === "mine" && selection?.versionId
+    ? `${riskLink()}&focusProposal=${encodeURIComponent(selection.versionId)}`
+    : riskLink();
 
   function proposalLink(draft: Proposal) {
     return riskLink(draft.riskId, draft.versionId);
@@ -153,7 +162,7 @@ export function Register({ api, account, view, onViewChange, label, initial }: {
     {error && <p role="alert" className="error">{error}</p>}
     <p role="status" className="notice register-notice">{message}</p>
     {selection ? <>
-      <a className="quiet back" href={riskLink()}>← К списку</a>
+      <a className="quiet back" href={backLink}>← К списку</a>
       <RiskCard key={`${selection.riskId}/${reloadPeriod}`}
         initial={cardPeriod === 0 && selection === initial.selection ? initial.card : undefined}
         refresh={cardPeriod} onReload={reloadCard} tab={tab}
@@ -210,7 +219,7 @@ export function Register({ api, account, view, onViewChange, label, initial }: {
       {currentList?.view === "archive" && currentList.items.length > 0 &&
         <RiskTable items={currentList.items} label={label} riskLink={riskLink} archived />}
       {currentList?.view === "mine" && currentList.items.length > 0 &&
-        <ProposalTable items={currentList.items} label={label} riskLink={riskLink} />}
+        <PersonalProposals items={currentList.items} focusProposal={initial.focusProposal} riskLink={riskLink} />}
       {currentList?.view === "review" && currentList.items.length > 0 &&
         <div className="stack">{groupSections(currentList.items).map(({ group, items }) =>
           <section key={group?.id ?? "ungrouped"} className="risk-group-section">
@@ -269,17 +278,52 @@ function RiskTable({ items, label, riskLink, archived = false }: {
   </div>;
 }
 
+function PersonalProposals({ items, focusProposal, riskLink }: {
+  items: Proposal[];
+  focusProposal?: string;
+  riskLink: (riskId: string, versionId: string) => string;
+}) {
+  const focused = items.find((proposal) => proposal.versionId === focusProposal && proposal.status !== "APPROVED");
+  const openStatus = focused?.status ??
+    actionableProposalStatuses.find((status) => items.some((proposal) => proposal.status === status));
+  return <div className="stack">
+    {personalProposalStatuses.map((status) => {
+      const proposals = items.filter((proposal) => proposal.status === status);
+      if (!proposals.length) return null;
+      proposals.sort((left, right) => proposalTitleOrder.compare(proposalTitle(left), proposalTitle(right)));
+      return <details key={status} className="panel personal-proposals" open={status === openStatus}>
+        <summary>{proposalStatuses[status]} <span className="badge">{proposals.length}</span></summary>
+        <ul>
+          {proposals.map((proposal) => {
+            const state = proposal.fields.riskState;
+            return <li key={proposal.versionId}>
+              <a href={riskLink(proposal.riskId, proposal.versionId)}>{proposalTitle(proposal)}</a>
+              {proposal.kind === "EDIT" && <small>
+                {state === "REMOVED" || state === "MATERIALIZED" ? "Завершение риска" : "Правка"}
+              </small>}
+            </li>;
+          })}
+        </ul>
+      </details>;
+    })}
+  </div>;
+}
+
 function ProposalTable({ items, label, riskLink }: {
   items: Proposal[];
   label: string;
   riskLink: (riskId: string, versionId: string) => string;
 }) {
-  return <div className="panel table-wrap">
-    <table aria-label={label}>
+  return <div className="panel table-wrap" tabIndex={0} role="region" aria-label={label}>
+    <table aria-label={label} className="review-proposal-table">
+      <colgroup>
+        <col className="proposal-title-column" /><col className="proposal-kind-column" />
+        <col className="proposal-author-column" /><col className="proposal-status-column" />
+      </colgroup>
       <thead><tr><th>Предложение</th><th>Вид</th><th>Автор</th><th>Статус</th></tr></thead>
       <tbody>{items.map((proposal) => <tr key={proposal.versionId}>
         <th scope="row"><a className="text-button" href={riskLink(proposal.riskId, proposal.versionId)}>
-          {proposal.fields.title || "Без названия"}</a></th>
+          {proposalTitle(proposal)}</a></th>
         <td>{proposal.kind === "FIRST" ? "Новый риск" : "Правка"}</td>
         <td>{proposal.author.displayName}</td><td><span className="badge">{proposalStatuses[proposal.status]}</span></td>
       </tr>)}</tbody>

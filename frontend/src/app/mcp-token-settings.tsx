@@ -60,7 +60,7 @@ export function McpTokenSettings({ api, initial }: { api: Api; initial: McpToken
 
   return <section className="panel form-panel stack" aria-labelledby="mcp-token-heading">
     <h2 id="mcp-token-heading">Персональный MCP-токен</h2>
-    <p className="muted">Для подключения Codex к реестру. Токен выдаётся на 30 дней.</p>
+    <p className="muted">Для подключения ИИ-агентов к реестру через MCP. Токен выдаётся на 30 дней.</p>
     <dl className="details" aria-live="polite">
       <div><dt>Статус</dt><dd>{statusLabels[tokenStatus.status]}</dd></div>
       {tokenStatus.expiresAt && <div>

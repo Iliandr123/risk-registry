@@ -108,6 +108,12 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     assert.equal(await link(reviewer, "Участники").count(), 0);
 
     await button(author, "＋ Предложить риск").click();
+    await author.getByLabel("Название *", { exact: true }).fill(`Отдельный черновик ${suffix}`);
+    await button(author, "Сохранить черновик").click();
+    await text(author, "Черновик сохранён.").waitFor();
+    await link(author, "← К списку").click();
+
+    await button(author, "＋ Предложить риск").click();
     await author.getByLabel("Название *", { exact: true }).fill(title);
     assert.equal(await author.getByLabel(/Владелец|Ответственный/).count(), 0);
     await button(author, "Сохранить черновик").click();
@@ -133,6 +139,18 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await button(author, "Отправить на ревью").click();
     await text(author, "Предложение отправлено на ревью.").waitFor();
 
+    const versionId = new URL(author.url()).searchParams.get("version");
+    assert.ok(versionId);
+    await link(author, "← К списку").click();
+    const listUrl = new URL(author.url());
+    assert.equal(listUrl.searchParams.get("view"), "mine");
+    assert.equal(listUrl.searchParams.get("focusProposal"), versionId);
+    const openSections = author.locator("main details[open]");
+    await openSections.locator("summary").filter({ hasText: /^На ревью 1$/ }).waitFor();
+    assert.equal(await openSections.count(), 1);
+    await author.locator("main details:not([open]) > summary").filter({ hasText: /^Черновик 1$/ }).waitFor();
+    await link(openSections, title).waitFor();
+
     await openListedRisk(reviewer, "На ревью", title);
     await openListedRisk(stale, "На ревью", title);
     await button(stale, "Утвердить").waitFor();
@@ -150,11 +168,14 @@ test("рабочий пилот: первый вход, роли, отзыв с�
     await stale.reload();
     await text(stale, "Статус · Возвращено").waitFor();
 
-    await openListedRisk(author, "Мои предложения", title);
+    await author.reload();
+    const returnedSection = openSections.filter({ has: author.locator("summary").filter({ hasText: /^Возвращено 1$/ }) });
+    await link(returnedSection, title).click();
     await author.getByRole("heading", { name: title, exact: true }).waitFor();
+    await text(author, "Статус · Возвращено").waitFor();
     await author.getByText(explanation, { exact: false }).first().waitFor();
     const authorUrl = author.url();
-    const versionId = new URL(authorUrl).searchParams.get("version");
+    assert.equal(new URL(authorUrl).searchParams.get("version"), versionId);
     const response = author.getByLabel("Ответ на замечание");
     const firstReply = "Срок указан в инструкции для операторов.";
     await response.fill(firstReply);

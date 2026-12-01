@@ -1428,6 +1428,132 @@ test("компоненты пилота через сервер Next.js и ко�
     }
   });
 
+  await t.test("личный список группирует версии по статусу и сортирует их по отображаемому названию", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1280, height: 900 } });
+      await page.context().addCookies([{ url: "https://localhost/", name: "__Host-risk_session", value: "mock-session",
+        secure: true, httpOnly: true, sameSite: "Lax" }]);
+      const longTitle = "Несогласованность обновлений при повторной обработке заявки ".repeat(2).trim();
+      const { groupId, ...editFields } = firstProposal.fields;
+      const items: Proposal[] = [
+        { ...firstProposal, status: "IN_REVIEW", versionId: submissionId },
+        { ...firstProposal, status: "CLOSED", versionId: retrySubmissionId },
+        { ...firstProposal, status: "RETURNED", versionId: olderOccurrence.id,
+          fields: { ...firstProposal.fields, title: longTitle } },
+        { ...firstProposal, status: "DRAFT", versionId: replacement.id },
+        { ...firstProposal, status: "RETURNED", versionId, kind: "EDIT", fields: { ...editFields, title: "Авария" } },
+        { ...firstProposal, status: "RETURNED", versionId: occurrence.id, kind: "EDIT",
+          fields: { ...editFields, title: "Авария", riskState: "REMOVED", closureReason: "Риск снят" } },
+        { ...firstProposal, status: "RETURNED", versionId: payments.id,
+          fields: { ...editFields, groupId, title: "" } },
+        { ...firstProposal, status: "WITHDRAWN", versionId: signIn.id, kind: "EDIT",
+          fields: { ...editFields, riskState: "MATERIALIZED", closureReason: "Риск реализовался" } },
+      ];
+      const load = async (items: Proposal[]) => {
+        backend.expect(pageExchanges(account, { view: "mine", items }));
+        await page.goto(`${base}/?view=mine`);
+        backend.assertComplete();
+      };
+      const headers = page.locator("main details > summary");
+      const openHeaders = page.locator("main details[open] > summary");
+      await load(items);
+      assert.deepEqual(await headers.allTextContents(), ["Возвращено 4", "Черновик 1", "На ревью 1", "Отозвано 1", "Закрыто 1"]);
+      assert.deepEqual(await openHeaders.allTextContents(), ["Возвращено 4"]);
+      assert.equal(await page.getByRole("table").count(), 0);
+      const returned = page.locator("main details[open]");
+      const links = returned.getByRole("link");
+      assert.deepEqual(await links.allTextContents(), ["Авария", "Авария", "Без названия", longTitle]);
+      for (const [index, id] of [versionId, occurrence.id, payments.id, olderOccurrence.id].entries()) {
+        assert.equal(await links.nth(index).getAttribute("href"), `/?view=mine&risk=${riskId}&version=${id}`);
+      }
+      assert.deepEqual(await returned.locator("li").allTextContents(),
+        ["АварияПравка", "АварияЗавершение риска", "Без названия", longTitle]);
+
+      const screenshots = process.env.PILOT_PERSONAL_PROPOSALS_SCREENSHOTS;
+      if (screenshots) {
+        await mkdir(screenshots, { recursive: true });
+        await page.screenshot({ path: join(screenshots, "my-proposals-wide.png"), fullPage: true });
+      }
+      await page.setViewportSize({ width: 390, height: 844 });
+      const longLink = returned.getByRole("link", { name: longTitle, exact: true });
+      assert.ok(await longLink.evaluate((link) => link.getClientRects().length > 1));
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+      if (screenshots) await page.screenshot({ path: join(screenshots, "my-proposals-narrow.png"), fullPage: true });
+
+      await headers.filter({ hasText: "Черновик" }).press("Enter");
+      assert.deepEqual(await openHeaders.allTextContents(), ["Возвращено 4", "Черновик 1"]);
+      await headers.filter({ hasText: "Возвращено" }).press("Space");
+      assert.deepEqual(await openHeaders.allTextContents(), ["Черновик 1"]);
+      await headers.filter({ hasText: "Отозвано" }).click();
+      assert.deepEqual(await openHeaders.allTextContents(), ["Черновик 1", "Отозвано 1"]);
+      assert.equal(await page.getByText("Завершение риска", { exact: true }).filter({ visible: true }).count(), 1);
+      assert.equal(await page.locator("main").getByText(participant.displayName, { exact: true }).count(), 0);
+
+      const withoutReturned = items.filter(({ status }) => status !== "RETURNED");
+      await load(withoutReturned);
+      assert.deepEqual(await openHeaders.allTextContents(), ["Черновик 1"]);
+      await load(withoutReturned.filter(({ status }) => status !== "DRAFT"));
+      assert.deepEqual(await openHeaders.allTextContents(), ["На ревью 1"]);
+      await load(items.filter(({ status }) => status === "WITHDRAWN" || status === "CLOSED"));
+      assert.deepEqual(await headers.allTextContents(), ["Отозвано 1", "Закрыто 1"]);
+      assert.deepEqual(await openHeaders.allTextContents(), []);
+      await load([]);
+      assert.equal(await headers.count(), 0);
+      await page.getByRole("heading", { name: "Записей пока нет" }).waitFor();
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await t.test("возврат в личный список раскрывает актуальный статус выбранной версии", async () => {
+    const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
+    try {
+      const page = await signedInPage(browser);
+      const returned: Proposal = { ...firstProposal, status: "RETURNED", versionId: replacement.id };
+      const closed: Proposal = { ...firstProposal, status: "CLOSED" };
+      const reviewed: Proposal = { ...closed, status: "IN_REVIEW" };
+      const listPage = (proposal: Proposal) => pageExchanges(account, { view: "mine", items: [returned, proposal] });
+      const openHeaders = page.locator("main details[open] > summary");
+      const focusLink = `/?view=mine&focusProposal=${versionId}`;
+
+      backend.expect(listPage(closed));
+      await page.goto(base + focusLink);
+      assert.deepEqual(await openHeaders.allTextContents(), ["Закрыто 1"]);
+      backend.assertComplete();
+
+      backend.expect([...listPage(closed), ...cardExchanges(null, closed, { ...history, publishedVersions: [] })]);
+      await page.locator("main details[open]").getByRole("link", { name: title, exact: true }).click();
+      await page.getByText("Статус · Закрыто", { exact: true }).waitFor();
+      backend.assertComplete();
+
+      const back = page.getByRole("link", { name: /К списку/ });
+      assert.equal(await back.getAttribute("href"), focusLink);
+      backend.expect(listPage(closed));
+      await back.click();
+      assert.deepEqual(await openHeaders.allTextContents(), ["Закрыто 1"]);
+      backend.assertComplete();
+
+      backend.expect([...listPage(reviewed), ...cardExchanges(null, reviewed, { ...history, publishedVersions: [] })]);
+      await page.goto(`${base}/?view=mine&risk=${riskId}&version=${versionId}`);
+      await page.getByText("Статус · На ревью", { exact: true }).waitFor();
+      backend.assertComplete();
+      backend.expect(listPage(closed));
+      await back.click();
+      assert.deepEqual(await openHeaders.allTextContents(), ["Закрыто 1"]);
+      backend.assertComplete();
+
+      for (const suffix of [`&focusProposal=${occurrence.id}`, `&focusProposal=${versionId}&focusProposal=${versionId}`]) {
+        backend.expect(listPage(closed));
+        await page.goto(`${base}/?view=mine${suffix}`);
+        assert.deepEqual(await openHeaders.allTextContents(), ["Возвращено 1"]);
+        backend.assertComplete();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
   await t.test("отказ атомарной отправки оставляет локальный ввод и позволяет отправить его снова", async () => {
     const browser = await chromium.launch({ channel: process.env.PILOT_BROWSER ?? "chrome" });
     try {
@@ -1880,8 +2006,9 @@ test("компоненты пилота через сервер Next.js и ко�
       const reviewer = { ...account, isReviewer: true };
       const { groupId, ...fieldsWithoutGroup } = firstProposal.fields;
       const proposal = { ...firstProposal, group: payments, fields: { ...firstProposal.fields, groupId: payments.id } };
+      const completionTitle = "Завершение риска недоступности входа после нескольких попыток авторизации в часы пик";
       const completion = { ...proposal, riskId: authorId, versionId: occurrence.id, kind: "EDIT" as const, group: signIn,
-        fields: { ...fieldsWithoutGroup, title: "Завершение", riskState: "REMOVED" as const, closureReason: "Риск снят" } };
+        fields: { ...fieldsWithoutGroup, title: completionTitle, riskState: "REMOVED" as const, closureReason: "Риск снят" } };
       const ungrouped = { ...proposal, riskId: signIn.id, versionId: olderOccurrence.id, group: null,
         fields: { ...fieldsWithoutGroup, groupId, title: "Общий риск" } };
       const second = { ...proposal, riskId: payments.id, versionId: replacement.id, fields: { ...proposal.fields, title: "Авария сети" } };
@@ -1890,9 +2017,29 @@ test("компоненты пилота через сервер Next.js и ко�
       await page.getByRole("heading", { name: payments.name, exact: true }).waitFor({ timeout: 4_000 });
       assert.deepEqual(await page.getByRole("heading", { level: 2 }).allTextContents(), [signIn.name, payments.name, "Без группы"]);
       assert.deepEqual(await page.getByRole("table", { name: payments.name }).getByRole("rowheader").allTextContents(), [title, second.fields.title]);
-      await page.getByRole("table", { name: signIn.name }).getByRole("link", { name: "Завершение" }).waitFor();
+      const longTitle = page.getByRole("table", { name: signIn.name }).getByRole("link", { name: completionTitle });
+      await longTitle.waitFor();
       await page.getByRole("table", { name: "Без группы" }).getByRole("link", { name: "Общий риск" }).waitFor();
-      await groupScreenshot(page, "review-queue.png");
+      const tables = page.getByRole("table");
+      const columnPositions = (index: number) => tables.nth(index).getByRole("columnheader").evaluateAll(
+        (cells) => cells.map((cell) => {
+          const { x, width } = cell.getBoundingClientRect();
+          return [x, width];
+        }),
+      );
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        const first = await columnPositions(0);
+        assert.deepEqual(await columnPositions(1), first);
+        assert.deepEqual(await columnPositions(2), first);
+        await groupScreenshot(page, width === 1280 ? "review-queue.png" : "review-queue-mobile.png");
+      }
+      assert.ok(await longTitle.evaluate((link) => link.getClientRects().length > 1));
+      assert.ok(await tables.first().evaluate((table) => {
+        const wrapper = table.parentElement!;
+        wrapper.scrollLeft = 100;
+        return wrapper.scrollLeft > 0 && document.documentElement.scrollWidth === window.innerWidth;
+      }));
       backend.assertComplete();
     } finally {
       await browser.close();

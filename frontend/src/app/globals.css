@@ -89,12 +89,22 @@ p { line-height: 1.48; }
 .active-filters button { justify-self: end; }
 .risk-group-section { min-width: 0; }
 .risk-group-section > h2 { margin: 0 0 .55rem; overflow-wrap: anywhere; }
+.personal-proposals { min-width: 0; }
+.personal-proposals summary { padding: .85rem 1rem; border-radius: 12px; cursor: pointer; font-weight: 700; }
+.personal-proposals summary:hover { background: #f7fbfa; }
+.personal-proposals summary .badge { margin-inline-start: .4rem; }
+.personal-proposals ul { margin: 0; padding: 0; list-style: none; }
+.personal-proposals li { padding: .75rem 1rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.personal-proposals li > a { font-weight: 600; }
+.personal-proposals small { display: block; margin-top: .2rem; }
 .empty { padding: 2rem; }
 .empty p { margin-top: .5rem; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: .9rem; }
-.active-risk-table { min-width: 900px; table-layout: fixed; }
-.active-risk-table tbody { overflow-wrap: anywhere; }
+.active-risk-table { min-width: 900px; }
+.review-proposal-table { min-width: 600px; }
+.active-risk-table, .review-proposal-table { table-layout: fixed; }
+.active-risk-table tbody, .review-proposal-table tbody { overflow-wrap: anywhere; }
 .risk-title-column { width: 23%; }
 .risk-assignee-column { width: 15%; }
 .risk-likelihood-column { width: 12%; }
@@ -102,6 +112,10 @@ table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 .risk-priority-column { width: 12%; }
 .risk-assessed-column { width: 11%; }
 .risk-review-column { width: 18%; }
+.proposal-title-column { width: 42%; }
+.proposal-kind-column { width: 16%; }
+.proposal-author-column { width: 26%; }
+.proposal-status-column { width: 16%; }
 thead { background: #eef3f4; white-space: nowrap; }
 th, td { padding: .9rem .8rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
 tbody tr:last-child > * { border-bottom: none; }

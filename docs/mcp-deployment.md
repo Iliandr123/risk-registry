@@ -37,11 +37,17 @@ server {
 
 Проверьте конфигурацию командой `nginx -t` и примените её через `nginx -s reload`. Повторите после замены контейнеров, если изменились адреса upstream.
 
-## Подключение и проверка в Codex
+## Подключение ИИ-агента и проверка доступа
 
 1. Войдите в веб-реестр под активным аккаунтом участника. В профиле выпустите персональный MCP-токен. Секрет показывается один раз и действует 30 дней. При перевыпуске предыдущий токен сразу теряет силу.
-2. Передайте токен в переменную окружения `RISK_REGISTER_MCP_TOKEN` процесса, из которого запускаете Codex. В POSIX-терминале с Bash используйте скрытый ввод `read -rs RISK_REGISTER_MCP_TOKEN; export RISK_REGISTER_MCP_TOKEN`. В PowerShell 7 используйте `$env:RISK_REGISTER_MCP_TOKEN = Read-Host "MCP-токен" -MaskInput`. Храните секрет вне репозитория, конфигурации Codex и истории команд.
-3. Добавьте сервер командой ниже или внесите эквивалентный блок в пользовательский `config.toml`. Подставьте внутренний HTTPS-адрес стенда. [Настройки Streamable HTTP в Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#streamable-http-servers)
+2. Добавьте в MCP-клиент внутренний HTTPS-адрес реестра с путём `/mcp`. Выберите транспорт Streamable HTTP. Настройте заголовок `Authorization: Bearer <токен>` через хранилище секретов клиента или переменную окружения. Хост клиента должен иметь доступ к внутреннему маршруту.
+3. Запустите сессию ИИ-агента и попросите вызвать `list_risk_groups`. Успешный ответ содержит группы реестра, включая «Без группы», даже если других групп пока нет.
+
+### Пример настройки Codex
+
+Передайте токен в переменную окружения `RISK_REGISTER_MCP_TOKEN` процесса, из которого запускаете Codex. В Bash используйте скрытый ввод `read -rs RISK_REGISTER_MCP_TOKEN; export RISK_REGISTER_MCP_TOKEN`. В PowerShell 7 используйте `$env:RISK_REGISTER_MCP_TOKEN = Read-Host "MCP-токен" -MaskInput`. Храните секрет вне репозитория, файлов конфигурации и истории команд.
+
+Добавьте сервер командой ниже или внесите эквивалентный блок в пользовательский `config.toml`. Подставьте внутренний HTTPS-адрес стенда. [Настройки Streamable HTTP в Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#streamable-http-servers)
 
 ```sh
 codex mcp add risk_register --url https://risks.example.internal/mcp --bearer-token-env-var RISK_REGISTER_MCP_TOKEN
@@ -53,7 +59,10 @@ url = "https://risks.example.internal/mcp"
 bearer_token_env_var = "RISK_REGISTER_MCP_TOKEN"
 ```
 
-4. Запустите новую сессию Codex из окружения с токеном. Попросите вызвать `list_risk_groups` сервера `risk_register` и вывести результат. Успешный ответ содержит группы реестра, включая «Без группы», даже если других групп пока нет.
+### Другие MCP-клиенты
+
+- В Claude Code используйте транспорт `http` и Bearer-заголовок. [Настройка MCP в Claude Code](https://code.claude.com/docs/en/mcp)
+- В DeepSeek Harness используйте транспорт `streamable-http` и ссылку на секрет в заголовке `Authorization: Bearer ${credential:RISK_REGISTER_MCP_TOKEN}`. [Настройка MCP Manager в DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-manager/README.md#minimal-configuration)
 
 ## Откат
 
@@ -79,4 +88,4 @@ printf 'header = "Authorization: Bearer %s"\n' "$RISK_REGISTER_MCP_TOKEN" |
     https://risks.example.internal/mcp
 ```
 
-4. После проверок откройте доступ команде. Участники входят в веб-реестр заново, выпускают новые токены и обновляют переменную окружения перед запуском Codex. Повторите вызов `list_risk_groups` с новым токеном.
+4. После проверок откройте доступ команде. Участники входят в веб-реестр заново, выпускают новые токены и обновляют секрет в своих MCP-клиентах. Повторите вызов `list_risk_groups` с новым токеном.
